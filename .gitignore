@@ -1,50 +1,39 @@
-# Build output, dependencies, and caches
-target/
-node_modules/
-dist/
-build/
-out/
-artifacts/
-coverage/
-output/
-.playwright-cli/
-.cache/
-.vite/
-.pnpm-store/
-.turbo/
-.parcel-cache/
-.eslintcache
-*.tsbuildinfo
-vendor/sayit/native/transcribe-libs/
-src-tauri/transcribe-libs/
-
-# Credentials, certificates, and local environment
-.env
-.env.*
-.envrc
+# Credentials and machine-local configuration
+.env*
 *.local
 *.local.*
 .npmrc
 .pypirc
 .netrc
+.git-credentials
+.gitconfig.local
 .aws/
 .ssh/
-secrets/
-credentials/
-credentials*.json
-secrets*.json
+.kube/
+.docker/config.json
+.terraform/
+*.tfstate*
+secrets*
+credentials*
 auth.json
 tokens.json
+api-keys.*
+api_keys.*
+service-account*.json
+_htpasswd
+id_rsa*
+id_ed25519*
+*.token
 *.key
 *.pem
+*.der
 *.p12
 *.pfx
+*.ppk
 *.jks
 *.keystore
 *.crt
 *.cer
-id_rsa*
-id_ed25519*
 
 # Editor, agent, and virtual-environment state
 .vscode/
@@ -53,12 +42,17 @@ id_ed25519*
 .fleet/
 .cursor/
 .windsurf/
+.trae/
+.roo/
+.continue/
+continue/
 .kiro/
 .history/
 .vscode-test/
 .codex/
 .agents/
 .claude/
+.claude.json
 .omx/
 .aider*
 .zcode/
@@ -68,19 +62,25 @@ id_ed25519*
 .agent*/
 .v2c/
 .video_agent/
+.playwright-cli/
 *.code-workspace
 *.suo
 *.user
 .venv/
 venv/
-__pycache__/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
 
-# Internal documentation stays local. Public usage and legal notices are retained.
+# Internal documents and development records
+docs/
+documentation/
 plans/
 notes/
+drafts/
+private/
+internal/
+dev/
+dev-notes/
+.archive/
+.research/
 PRD*
 PDD*
 *.md
@@ -92,56 +92,90 @@ PDD*
 *.docx
 *.ppt
 *.pptx
+*.xls
+*.xlsx
 *.ipynb
-# Public usage and required third-party attribution are deliberate exceptions.
+
+# Public README and required attribution
 !/README.md
 !/THIRD_PARTY_NOTICES.md
-!**/LICENSE.md
-!**/COPYING.md
-!vendor/**/UPSTREAM.md
+!/vendor/sayit/UPSTREAM.md
+!/vendor/**/LICENSE.md
+!/vendor/**/COPYING.md
 
-# Reference checkouts are not application dependencies
+# Local upstream and reference checkouts
 /refs/
 /remote-mic-app/
 /remote-mic-app-windows/
 
-# Generated Tauri schemas, recordings, models, and local application data
-src-tauri/gen/schemas/
-src-tauri/icons/android/
-src-tauri/icons/ios/
-src-tauri/icons/Square*Logo.png
-src-tauri/icons/StoreLogo.png
-src-tauri/icons/icon.icns
+# Generated builds, caches, and test output
+target/
+node_modules/
+dist/
+build/
+out/
+artifacts/
+output/
+coverage/
+test-results/
+playwright-report/
+.cache/
+.vite/
+.pnpm-store/
+.turbo/
+.parcel-cache/
+.eslintcache
+.next/
+.nuxt/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.tsbuildinfo
+
+# Generated Tauri resources
+/src-tauri/gen/schemas/
+/vendor/sayit/native/gen/schemas/
+/src-tauri/transcribe-libs/
+/vendor/sayit/native/transcribe-libs/
+/src-tauri/icons/android/
+/src-tauri/icons/ios/
+/src-tauri/icons/Square*Logo.png
+/src-tauri/icons/StoreLogo.png
+/src-tauri/icons/icon.icns
+
+# Local app data, exports, and model files
 /data/
 /logs/
 /recordings/
 /models/
 /backups/
-*.sqlite
-*.sqlite3
-*.sqlite-wal
-*.sqlite-shm
-*.db
-*.db-wal
-*.db-shm
-*.sqlite3-wal
-*.sqlite3-shm
 /settings.json
 /statistics.json
 /history.jsonl
+sayit-config-*.json
+*.db
+*.db-*
+*.db.corrupt-*
+*.db.recovering/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 *.wav
 *.mp3
 *.pcm
-!public/*.pcm
 *.gguf
 *.ggml
 *.onnx
 *.safetensors
 *.ckpt
 *.pth
-!vendor/sayit/native/resources/*.wav
+!/public/*.pcm
+!/vendor/sayit/native/resources/*.wav
 
-# Release binaries and temporary files
+# Packages, logs, and temporary files
 *.exe
 *.msi
 *.dll
@@ -151,54 +185,10 @@ src-tauri/icons/icon.icns
 *.tar
 *.tar.gz
 *.dmp
-.DS_Store
-Thumbs.db
 *.log
 *.tmp
 *.bak
-
-# ── 2026-10-27 统一范式补全（与 techdou 仓 .gitignore 标准对齐）──
-
-# ── 私密信息与密钥：绝不入库 ──
-secrets*
-credentials*
-*.token
-_htpasswd
-
-
-# ── 开发软件配置目录：本地工具状态不上传 ──
-.claude.json
-.trae/
-.roo/
-continue/
-
-
-# ── 内部文档与开发状态：不入版本控制，避免泄漏 ──
-# README.md / CHANGELOG.md / SKILL.md / references/ / evals/ 是仓库正式内容，保持跟踪
-drafts/
-private/
-internal/
-dev/
-dev-notes/
-.archive/
-.research/
-*.draft.md
-*.local.md
-*.wip.md
-DEVLOG.md
-TODO.md
-STATUS.md
-
-
-# ── Python 运行产物 ──
-*.py[cod]
-
-
-# ── Node 前端产物 ──
-.next/
-.nuxt/
-
-
-# ── 系统与临时文件 ──
+.DS_Store
+Thumbs.db
 desktop.ini
 *~

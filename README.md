@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src/assets/voicehub.svg" width="80" height="80" alt="VoiceHub Logo" />
+  <img src="src/assets/voicehub.svg" width="72" height="72" alt="VoiceHub" />
 </p>
 
 # 声枢 VoiceHub
@@ -7,115 +7,67 @@
 [![CI](https://github.com/techdou/VoiceHub/actions/workflows/ci.yml/badge.svg)](https://github.com/techdou/VoiceHub/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/techdou/VoiceHub)](https://github.com/techdou/VoiceHub/releases)
 
-声枢是面向 Windows 的语音输入工作区，整合原声桥的蓝牙遥控器与按键映射，以及内嵌 SayIt 0.2.5 的录音、识别、云供应商体系、AI 整理和文本填入功能。默认直接传输遥控器音频，无需运行独立 SayIt，也无需安装虚拟声卡。
+声枢是 Windows 上的语音输入工作区。按住小米蓝牙遥控器的语音键说话，松手后即可把识别结果填入当前输入框。也可以直接使用电脑麦克风和键盘快捷键。
 
-```text
-遥控器语音键 → 蓝牙音频 → 声枢录音会话 → 本地或第三方 ASR → 当前输入框
-遥控器按键   → 设备来源校验 → 按键统计与自定义映射
-```
+当前源码内嵌 SayIt 0.2.5，提供本地和云端语音识别（ASR）、AI 整理、热词、文字替换和历史记录。内嵌模式直接接收遥控器音频，无需另装 SayIt 或虚拟声卡。
 
-## 界面预览
+[下载 Windows 安装包或便携版](https://github.com/techdou/VoiceHub/releases/latest) · [反馈问题](https://github.com/techdou/VoiceHub/issues)
 
-| 主工作区 | 按键映射 |
-| :---: | :---: |
-| ![主工作区](site/assets/home.png) | ![按键映射](site/assets/buttons.png) |
-
-## 功能
-
-- 本地 GGUF 语音模型：内置模型下载、已有模型目录、自定义模型文件路径、加载验证、语言与加速器选择；多显卡机器可指定识别用的显卡，启动即按所选显卡预热，不再反复重载。
-- 云识别供应商：豆包、千问、小米、Groq、OpenAI、Google Gemini、OpenRouter 一家平台一份档案，模型从下拉选择，一把密钥覆盖同家全部模型；自填地址的「OpenAI 兼容」通道自动探测转写（transcriptions）与对话（chat）两种协议，豆包等对话端点与自部署服务均可直连。
-- 划词讲解：开启「上下文感知」后，选中一段文字按住语音键下指令（总结、解释、翻译等），可编辑选区由 AI 直接改写；网页等只读内容则弹出悬浮窗 Markdown 卡片，原文不动。
-- SayIt 语音设置：麦克风与快捷键、服务器连接、AI 服务与指令、热词、替换规则、历史重识别、收藏、导出和备份。
-- 自愈：本地数据库损坏时，主库和写入日志（WAL）一起归档。中断的归档会在下次启动时续做，归属不明的 WAL 单独保留。数据库暂时打不开时使用临时库，跳过保留期清理并暂停导入和备份。主窗口崩溃或未能创建时自动重载或重建，键盘钩子被系统摘除后自动装回。本地模型识别长录音时按停顿分段，显卡出错时本次改用 CPU。
-- 悬浮窗与窗口：录音波形可自定义配色；窗口收进托盘后降低主界面的内存占用，从托盘打开时恢复并解除最小化；「跟随系统默认」麦克风时跳过虚拟声卡。
-- 独立声枢 Logo、统一工作区和主题。应用生命周期由声枢管理，不使用独立 SayIt 的自动更新器。
-- 遥控器语音输入：音频解码、增益调节、电平显示与会话历史。
-- 按键映射：RC003 实有 9 键（触摸板上/下/确认、Home、菜单、左、右、TV、电源）绑定快捷键、媒体控制、音量、打开应用、删除整行等动作，支持单击、双击和长按；返回/音量±在 Windows 用户态不可达，不参与映射。
-- 按键映射改动即时保存生效，无需手动点保存；内置"删除整行"（Home → Shift+End → Backspace）等编辑动作，音量键同样支持双击 / 长按槽（如"音量减单击退格、双击删整行"）。
-- 使用统计：按键次数、语音会话数、累计时长、最长单次时长，支持今日、本周、近 7 天和全部范围。
-- 连接与音频自检、虚拟声卡安装引导、托盘常驻和可选开机自启。
-- 语音触发（录音键模式）：录音键可选"按住说话"（蓝牙音频直传，默认）或"免提"（按一下开始、再按结束，经电脑麦克风收音）；改动随设备连接页保存即时生效。
-- F5 拦截：遥控器语音键在系统层是 F5，声枢在遥控器在线期间拦截全部 F5（含键盘 F5），防止语音键漏出刷新网页丢失输入框内容；可在连接页关闭（关闭后仅靠录音会话窗口兜底），刷新网页用 Ctrl+R 不受影响。
-
-## 环境要求
-
-| 项目 | 要求 |
+| 设备连接 | 按键映射 |
 | --- | --- |
-| 操作系统 | Windows 10 1809 或更高版本，x64 |
-| 蓝牙 | 支持低功耗蓝牙（Bluetooth Low Energy，BLE）的适配器 |
-| 遥控器 | 小米蓝牙遥控器 2 Pro（RC003，按键链路按真机实测校准）；其他型号未验证 |
-| 窗口运行环境 | Microsoft Edge WebView2 Runtime |
-| 音频桥接 | 内嵌模式无需虚拟声卡；外部输入法兼容模式需要 VB-CABLE |
-| 文字识别 | 内嵌本地模型、第三方 API、自部署服务器，或外部输入法兼容模式 |
+| ![选择遥控器与语音工具](site/assets/connection.png) | ![遥控器按键与动作配置](site/assets/buttons.png) |
 
-自定义本地文件必须是 transcribe.cpp 支持的语音识别 GGUF，不能把任意聊天模型或 ONNX 权重直接当作 ASR 加载。其它模型可通过本机 OpenAI 兼容服务接入。
+## 安装与首次使用
 
-## 安装与使用
+需要 Windows 10 1809 或更高版本（x64）和 Microsoft Edge WebView2 Runtime。使用遥控器时需要支持低功耗蓝牙（BLE）的适配器。目前按小米蓝牙遥控器 2 Pro（RC003）校准，其他型号的支持情况取决于设备与固件。
 
-1. 从 [GitHub Releases](https://github.com/techdou/VoiceHub/releases) 获取已发布的安装包或便携版。主分支的新修复可能尚未包含在旧安装包中，也可以按下文从源码构建。
-2. 在 Windows 蓝牙设置中配对遥控器，在“设备连接”页选择设备，语音工具选择“声枢内嵌引擎”并保存。
-3. 在“语音引擎”选择本地模式，下载模型或选择已有 GGUF 文件并点击“加载并启用”。
-4. 使用第三方或本机服务时，选择云 API 模式，按平台添加服务档案（自部署或豆包等对话端点选「OpenAI 兼容」自填地址），填写模型与密钥。
-5. 在设备连接页点击“测试音频链路”，确认端点与识别链路工作正常。
-6. 聚焦目标输入框，按住遥控器语音键说话，松开后检查文字输入结果。
+1. 从 Releases 下载 x64 安装包，或将便携 ZIP 完整解压后运行。便携版需要随包附带的 DLL 和资源目录。安装包包含的功能以对应发行说明为准。
+2. 使用遥控器时，先在 Windows 蓝牙设置中配对，再到声枢的「设备连接」页刷新并选择设备。语音工具选「声枢内嵌引擎」。
+3. 打开「语音引擎」，选择本地、云 API 或服务器模式。使用本地模式时，先下载模型或加载已有的 GGUF 模型。
+4. 遥控器接入后，可在「设备连接」页运行「测试音频链路」。使用电脑麦克风时，在设置中选好输入设备和「按住说话」快捷键。
+5. 聚焦要输入的编辑框，按住语音键或快捷键说话，松手后检查结果。
 
-### 云识别服务与 OpenAI 兼容通道
+关闭主窗口会收进托盘。更换版本或完全停止应用时，从托盘菜单退出。
 
-在“云 API 模式”新建服务档案。官方供应商（豆包、千问、小米、Groq、OpenAI、Google Gemini、OpenRouter）只需填写 API Key，模型从下拉列表选择；「OpenAI 兼容」通道自填接口地址，面向自部署服务与豆包等对话端点：
+## 语音识别与整理
 
-| 字段 | 示例 / 要求 |
+| 模式 | 配置方式 |
 | --- | --- |
-| 接口地址 | `http://127.0.0.1:8000/v1`，也可填写完整的接口 URL |
-| 模型名称 | 服务实际支持的模型标识，例如 `whisper-1`；对话端点填写音频模型名 |
-| API Key | 服务要求鉴权时填写；无鉴权的本机服务可留空 |
+| 本地 | 下载内置模型或选择 transcribe.cpp 支持的语音识别 GGUF 文件。可选择计算后端和显卡。 |
+| 云 API | 添加豆包、千问、小米、Groq、OpenAI、Google Gemini、OpenRouter 等服务档案，按供应商要求填写模型和凭据。 |
+| 服务器 | 在客户端填写自部署 SayIt 服务地址。服务端需要另行部署。 |
 
-通道会自动探测对方使用转写协议还是对话协议：转写协议下客户端将音频封装为 WAV，通过 multipart `POST` 提交 `file`、`model` 和 `response_format=json`，服务需返回包含 `text` 字段的 JSON，例如：
+自部署服务若提供 OpenAI 兼容接口，也可在云 API 模式新建「OpenAI 兼容」档案。接口地址可以填基础地址（例如本机的 `http://127.0.0.1:8000/v1`），也可以填完整端点。客户端会探测转写或对话协议，模型和鉴权按实际服务填写。云端识别测试会发起请求，可能产生供应商费用。
 
-```json
-{"text":"识别出的文字"}
-```
+AI 整理可单独开关。开启「上下文感知」后，可以选中文字再说出总结、解释或翻译指令。可编辑选区中的结果会尝试替换原文。只读内容的结果会显示在悬浮卡片里。
 
-对话协议（豆包等 chat 端点）开箱即用，无需手动选择协议。基础地址会自动补齐对应协议的路径，完整接口地址不会重复追加；两种协议都不支持的服务无法通过本通道接入。旧版「自定义 ASR / OpenAI 兼容」配置升级后自动迁移为 OpenAI 兼容档案，地址、模型与密钥原样保留。
+## 遥控器与故障排查
 
-内嵌模式不需要配置 SayIt 联动快捷键；外部输入法兼容模式仍使用虚拟声卡和其原有快捷键。
+- 「按住说话」默认使用遥控器蓝牙音频直传。「免提」按一下开始、再按一下结束，使用电脑麦克风。
+- 「按键映射」支持 RC003 的触摸板上、下、确认，主页、菜单、左、右、TV 和电源键，可为单击、双击或长按配置动作。遥控器的音量加减键和返回键在当前 Windows 输入路径中不可映射。
+- 语音键在系统中表现为 F5。启用 F5 拦截时，遥控器在线期间也会拦截键盘 F5。需要恢复键盘 F5 时，可在「设备连接」中关闭该选项。
+- RC003 固件单次语音流约 60 秒。实验性长录音会尝试重连蓝牙音频，蓝牙直传模式的整段录音上限为 5 分钟。
+- 没有音频时先看连接状态和电平，再检查麦克风与识别模型。使用外部语音工具兼容模式时，还需检查 VB-CABLE 端点与工具快捷键。
+- 识别成功但未填入文字时，检查当前输入框的焦点和权限。安全输入框及管理员权限窗口可能限制模拟输入。
 
-语音配置保存在 `%LOCALAPPDATA%\app.soundbridge.windows\sayit`，原硬件配置路径不变。独立 SayIt 的数据和密钥不会自动复制，可使用设置中的备份导入。自定义模型直接读取原文件，不复制或删除模型权重。
-
-在“按键映射”页配置遥控器动作。关闭“启用按键映射”可以停止声枢执行映射，但不会关闭遥控器使用统计。
-
-关闭窗口会隐藏到托盘。需要完全停止声枢或更换版本时，请从托盘菜单选择退出，再启动新版本。
-
-便携版须保留可执行文件旁的 DLL 与 `resources/`，不要仅复制 EXE。没有遥控器时，可在设置中选择电脑麦克风和录音快捷键。
-
-## 统计范围与设备隔离
-
-- 按键统计基于已识别的遥控器按下事件；一次长按或双击的动作触发数不等于物理按下次数。
-- 输入来源必须是当前选中遥控器对应的蓝牙 HID（人机接口设备），通过设备路径和蓝牙地址校验后才进入统计与映射。
-- 普通鼠标、键盘和未选中的设备不计入遥控器按键统计。仅厂商品牌相同不构成匹配条件。
-- 语音统计记录会话数与时长，不代表识别字数、识别准确率或识别成功次数。
-- 旧版误计的数据不会被自动回溯修正，升级保留已有统计和历史。
+按键统计只记录已选遥控器的可识别输入。语音统计记录录音会话数和时长，历史页可查看实际识别结果。
 
 ## 数据与隐私
 
-为兼容已有配置，应用标识仍为 `app.soundbridge.windows`。硬件配置、统计、会话历史和宿主日志保存在本机：
+| 数据 | 位置或去向 |
+| --- | --- |
+| 遥控器配置、使用统计和宿主日志 | `%APPDATA%\app.soundbridge.windows\` |
+| 语音设置、历史、录音和默认模型 | `%LOCALAPPDATA%\app.soundbridge.windows\sayit\` |
+| 云端识别、服务器识别和 AI 整理 | 按所选模式将音频或文本发送到配置的服务。即使使用本地识别，打开云端 AI 整理仍会发送文本。 |
+| WebDAV 备份 | 启用后，所选数据会上传到配置的 WebDAV 服务。 |
 
-```text
-%APPDATA%\app.soundbridge.windows\
-  settings.json
-  statistics.json
-  history.jsonl
-  logs\
-```
+API 密钥应在应用设置中填写。配置导出、数据库、录音和诊断包可能包含凭据或个人信息。分享反馈时请提供应用版本、复现步骤和脱敏后的必要片段。公开截图应使用示例数据或经脱敏的界面。
 
-内嵌语音设置、识别历史、录音及默认模型保存在 `%LOCALAPPDATA%\app.soundbridge.windows\sayit\`。API 密钥保存在本机设置中，配置导出或备份可能包含凭据。请妥善保管，不要提交到 Git 或公开分享。
-
-声枢不主动上传这些使用记录。配置和日志可能包含设备标识、前台应用名称等本地信息；提交问题报告前应先脱敏，不要直接上传整个数据目录。云端识别会将录音发往所配置的服务，AI 整理会将文本发往所配置的 AI 服务，启用 WebDAV 备份时会上传所选择的备份数据。
-
-安装虚拟声卡需要下载第三方安装包，语音输入软件也可能联网或向其服务商发送音频与文本。请根据所选工具的设置和隐私政策判断数据去向。
+持久数据库暂时打不开时，应用使用临时库，并暂停保留期清理、导入和备份。数据库损坏时，应用会保留主库及关联的预写日志（WAL）。归属不明的 WAL 会单独保存。
 
 ## 从源码构建
 
-准备 Rust stable（MSVC 工具链）、Visual Studio 2022 C++ Build Tools、Windows SDK、Node.js 22+ 和 pnpm。安装 C++ 桌面开发与 CMake 工具组件。首次构建会编译本地推理依赖并下载所需资源。
+在 Windows x64 上准备 Node.js 22、pnpm 11、Rust stable（MSVC 工具链）、Visual Studio 2022 C++ Build Tools、Windows SDK 和 CMake 工具组件。首次构建会编译原生语音识别依赖。
 
 ```powershell
 git clone https://github.com/techdou/VoiceHub.git
@@ -126,75 +78,35 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-native.ps1 -Ac
 .\target\debug\voicehub-app.exe
 ```
 
-`-Standalone` 将前端资源嵌入应用，可脱离 Vite 启动。构建脚本负责初始化 MSVC、CMake 与本地推理库的构建环境。
+`-Standalone` 把前端资源嵌入可执行文件。开发时可在一个终端运行 `pnpm dev`，然后在另一个终端去掉 `-Standalone` 构建并启动桌面端。前端依赖 Tauri 原生接口，请在桌面应用中验证完整流程。
 
-### 开发与验证
-
-前端热更新需要两个终端。第一个运行 `pnpm dev`；第二个执行以下命令，生成使用开发服务器的原生应用：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-native.ps1 -Action build
-.\target\debug\voicehub-app.exe
-```
-
-默认开发地址为 `http://localhost:5173`。网页依赖 Tauri 原生接口，应通过桌面应用验收。
-
-运行测试与前端构建：
+### 测试和打包
 
 ```powershell
 pnpm test
 pnpm build
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-native.ps1 -Action test
+cargo clippy --workspace --all-targets --locked
 ```
 
-也可执行 `scripts/ci-preflight.ps1`，依次检查依赖安装、前端构建、前端测试、原生测试和独立应用构建。重新编译前先退出正在使用目标目录 DLL 的应用实例。
+也可运行 `scripts/ci-preflight.ps1` 依次检查依赖、前端、原生测试和独立应用构建。发布构建使用 `scripts/build-release.ps1`，在 `artifacts/` 生成 NSIS 安装包、便携 ZIP 和校验文件。传入 `-SkipInstaller` 可只构建便携版。默认构建支持 CPU 推理，Vulkan 是可选的构建能力。
 
-### 发布构建
+## 仓库目录
 
-```powershell
-# NSIS 安装包及便携 ZIP，附 SHA-256 校验文件
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
+| 路径 | 内容 |
+| --- | --- |
+| `src/` | Vue 遥控器工作区、界面资源和前端契约测试 |
+| `src-tauri/` | Tauri 桌面宿主、托盘、命令路由和硬件配置存储 |
+| `crates/voicehub-core/` | 遥控器协议、音频解码、手势、映射与统计 |
+| `crates/voicehub-windows/` | Windows 蓝牙、原始输入、按键注入和音频接口 |
+| `vendor/sayit/` | 内嵌语音工作区、原生识别运行时和上游归属信息 |
+| `public/`、`site/` | 应用静态资源与公开落地页 |
+| `scripts/`、`.github/workflows/` | 构建、打包、集成核验和持续集成 |
+| `docs/`、`refs/` | 本地内部资料与参考检出 |
+| `artifacts/`、`output/`、`dist/`、`target/` | 本地构建、测试和发布产物 |
 
-# 只生成便携版
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -SkipInstaller
-```
+仓库保留源码、运行资源、测试、依赖锁文件、公开 README 和必要的许可与归属文件。内部文档、开发工具配置、凭据、模型缓存和本地应用数据由 [`.gitignore`](.gitignore) 排除。提交前请检查暂存区。
 
-发布构建通过 Tauri CLI 打包前端资源。可执行文件位于 `target/release/`，NSIS 安装包位于 `target/release/bundle/nsis/`。整理后的发行产物位于 `artifacts/`，不纳入源码版本控制。GPU 加速为可选构建能力，需要匹配的工具链、后端与驱动；默认构建支持 CPU 推理。
+## 许可证
 
-## 目录结构
-
-```text
-.github/         持续集成工作流（前端测试、原生测试与构建）
-crates/
-  voicehub-core/    协议、音频解码、手势、映射与统计逻辑
-  voicehub-windows/ 蓝牙、原始输入、按键注入与 Windows 音频接口
-src/             硬件设置的 Vue 页面、共享资源与测试
-vendor/sayit/
-  frontend/      内嵌语音工作区与前端测试
-  native/        识别、模型、文本输入、存储与原生测试
-  LICENSE        上游许可证
-  UPSTREAM.md    上游版本与修改归属声明
-src-tauri/       桌面应用编排、命令、托盘及持久化
-public/          应用静态资源
-site/            GitHub Pages 落地页与界面截图
-scripts/         构建与验证脚本
-README.md        公开使用说明
-LICENSE          项目许可证
-THIRD_PARTY_NOTICES.md  第三方声明
-```
-
-开发计划与内部文档放在本地 `docs/`，构建产物放在 `artifacts/`，均不纳入版本控制。依赖目录、编辑器与代理配置、录音、模型、数据库、缓存、密钥和证书由 `.gitignore` 排除。README 和许可 / 上游归属说明是公开保留的例外；运行必需的图标和内置测试音频随源码保留。忽略规则不会移除已经提交到 Git 历史中的内容。
-
-## 已知限制与排查
-
-- 不同遥控器型号、固件和 HID 报文格式存在差异，不能保证所有实体按键均可识别。设备过滤的回归测试不能替代实体遥控器逐键和语音验证。
-- 遥控器固件限制单次语音流约 60 秒（实测固件忽略协议级续租命令）。开启"长录音（实验性）"后，超过 60 秒会自动断开并重续蓝牙音频，识别连续不断；若重续失败则在该处正常收尾，松开再按即可继续。
-- 按住说话（蓝牙直传）单段录音上限为五分钟。自动化测试不能替代实体遥控器长录音、不同 GPU 或所有云供应商账号的实机验证。
-- 文字未填入时，先确认目标输入框已聚焦。管理员权限窗口、安全输入框及特殊编辑器可能限制模拟输入，应结合诊断日志排查。
-- 内嵌模式无音频时，先检查遥控器连接状态、电平与所选识别模型。只有外部输入法兼容模式才需要核对 `CABLE Input` / `CABLE Output` 和虚拟声卡占用情况。
-- 遇到鼠标操作导致统计增加或额外确认，请先退出旧版声桥并确认运行的是修正版；不要同时运行不同版本。
-- `crates/voicehub-windows/examples/check_input_sources.rs` 是只读输入来源诊断工具，可列出设备并显示筛选结果。输出包含设备路径，分享前需要脱敏。
-
-## 许可证与第三方组件
-
-整合后的声枢按 [AGPL-3.0](vendor/sayit/LICENSE) 分发；原声桥硬件模块保留 [GPL-3.0-only](LICENSE) 声明。第三方组件与参考项目见 [第三方声明](THIRD_PARTY_NOTICES.md)。VB-CABLE 为 VB-Audio 的第三方软件，不随本仓库分发。小米遥控器为其所属公司的产品，本项目与小米无隶属关系。
+组合应用按 [AGPL-3.0](vendor/sayit/LICENSE) 分发。原声桥硬件模块保留 [GPL-3.0-only](LICENSE) 声明。上游版本与改动详见 [SayIt 集成说明](vendor/sayit/UPSTREAM.md)，其他依赖见 [第三方声明](THIRD_PARTY_NOTICES.md)。小米遥控器和 VB-CABLE 为各自权利方的产品。
