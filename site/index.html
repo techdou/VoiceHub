@@ -1,142 +1,163 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>声枢 VoiceHub — 把小米遥控器变成 Windows 无线麦克风</title>
-<meta name="description" content="声枢 VoiceHub：面向 Windows 的语音输入工作区。小米蓝牙遥控器直连本地/云端 ASR，开箱即用；录音键一键切换免提与按住说话，长录音断点自动续接。" />
-<link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
-<style>
-  :root {
-    --bg: #f7f8f8;
-    --panel: #ffffff;
-    --text: #1d1d1f;
-    --text-2: #6e6e73;
-    --accent: #16745b;
-    --accent-deep: #105c48;
-    --accent-soft: #e4f2ed;
-    --border: #e3e4e5;
-    --radius: 10px;
-    --maxw: 980px;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #191a1c; --panel: #232426; --text: #f5f5f7; --text-2: #98989d;
-      --accent: #6bd4b0; --accent-deep: #46ad8c; --accent-soft: #193f33; --border: #333537;
-    }
-  }
-  * { box-sizing: border-box; margin: 0; }
-  html { scroll-behavior: smooth; }
-  body {
-    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
-    background: var(--bg); color: var(--text); line-height: 1.65;
-  }
-  .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 24px; }
-
-  header { padding: 72px 0 40px; text-align: center; }
-  .logo { width: 76px; height: 76px; }
-  h1 { font-size: 34px; margin-top: 18px; letter-spacing: 0.5px; }
-  h1 .en { color: var(--text-2); font-weight: 500; }
-  .tagline { margin-top: 12px; font-size: 17px; color: var(--text-2); }
-  .actions { margin-top: 28px; display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
-  .btn {
-    display: inline-flex; align-items: center; gap: 8px; padding: 11px 26px;
-    border-radius: var(--radius); border: 1px solid var(--border); background: var(--panel);
-    color: var(--text); text-decoration: none; font-size: 15px; transition: border-color .15s;
-  }
-  .btn:hover { border-color: var(--accent); }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  .btn.primary:hover { background: var(--accent-deep); }
-  @media (prefers-color-scheme: dark) { .btn.primary { color: #10271f; } }
-
-  .flow {
-    margin: 8px auto 0; max-width: 640px; padding: 14px 20px; border: 1px dashed var(--border);
-    border-radius: var(--radius); color: var(--text-2); font-size: 13.5px; font-family: Consolas, monospace;
-    text-align: center;
-  }
-
-  section { padding: 44px 0; }
-  h2 { font-size: 22px; margin-bottom: 20px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
-  .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 18px 20px;
-  }
-  .card h3 { font-size: 15.5px; margin-bottom: 6px; color: var(--accent); }
-  .card p { font-size: 14px; color: var(--text-2); }
-
-  .shots { display: grid; gap: 22px; }
-  .shot img {
-    width: 100%; border: 1px solid var(--border); border-radius: var(--radius); display: block;
-    background: var(--panel);
-  }
-  .shot figcaption { margin-top: 8px; font-size: 13px; color: var(--text-2); }
-
-  footer {
-    border-top: 1px solid var(--border); margin-top: 24px; padding: 28px 0 48px;
-    color: var(--text-2); font-size: 13px;
-  }
-  footer a { color: var(--accent); text-decoration: none; }
-</style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f7f2">
+  <title>声枢 VoiceHub｜Windows 语音输入</title>
+  <meta name="description" content="用小米蓝牙遥控器或电脑麦克风，把语音直接填进 Windows 输入框。支持本地模型、云 API、自部署识别与遥控器按键映射。">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="landing.css">
+  <script defer src="landing.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
 
-<header class="wrap">
-  <img class="logo" src="assets/logo.svg" alt="VoiceHub" />
-  <h1>声枢 <span class="en">VoiceHub</span></h1>
-  <p class="tagline">把小米蓝牙遥控器变成 Windows 无线麦克风与语音遥控器</p>
-  <div class="actions">
-    <a class="btn primary" href="https://github.com/techdou/VoiceHub/releases/latest">下载最新版</a>
-    <a class="btn" href="https://github.com/techdou/VoiceHub">GitHub 源码</a>
-  </div>
-  <p class="flow">遥控器语音键 → 蓝牙音频直连 → 本地 / 云端识别 → 文字进入当前输入框</p>
-</header>
+  <header class="site-header shell" id="top">
+    <a class="brand" href="#top" aria-label="声枢 VoiceHub 首页">
+      <img src="assets/logo.svg" width="38" height="38" alt="">
+      <span>声枢 <span class="brand__en">VoiceHub</span></span>
+    </a>
+    <nav class="site-nav" aria-label="页面导航">
+      <a class="site-nav__section" href="#how">工作方式</a>
+      <a class="site-nav__section" href="#preview">界面预览</a>
+      <a class="site-nav__repo" href="https://github.com/techdou/VoiceHub">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
 
-<section class="wrap">
-  <h2>核心能力</h2>
-  <div class="cards">
-    <div class="card">
-      <h3>开箱即用的语音输入</h3>
-      <p>遥控器音频经蓝牙直传内置识别引擎，无需独立语音软件，也无需虚拟声卡。本地 GGUF 模型可指定显卡；云端供应商覆盖 OpenAI、Gemini、OpenRouter 等，OpenAI 兼容通道自动适配协议，豆包也能直连。</p>
+  <main id="main" tabindex="-1">
+    <section class="hero shell" aria-labelledby="hero-title">
+      <div class="hero__copy">
+        <p class="hero__intro">Windows 语音输入</p>
+        <h1 id="hero-title">按住说话，<br><span>松手成字。</span></h1>
+        <p class="hero__description">用小米蓝牙遥控器或电脑麦克风，把语音直接填进正在编辑的窗口。</p>
+        <div class="hero__actions">
+          <a class="download" href="https://github.com/techdou/VoiceHub/releases/latest">
+            下载 Windows 版 <span class="download__icon" aria-hidden="true">↓</span>
+          </a>
+          <span class="hero__system">Windows 10 / 11 · x64</span>
+        </div>
+      </div>
+
+      <figure class="voice-scene">
+        <div class="voice-scene__grid" aria-hidden="true"></div>
+        <div class="voice-scene__halo" aria-hidden="true"></div>
+        <div class="voice-scene__wave" aria-hidden="true">
+          <i style="--amp:.14"></i><i style="--amp:.27"></i><i style="--amp:.20"></i>
+          <i style="--amp:.47"></i><i style="--amp:.35"></i><i style="--amp:.72"></i>
+          <i style="--amp:.52"></i><i style="--amp:.91"></i><i style="--amp:.64"></i>
+          <i style="--amp:.78"></i><i style="--amp:.46"></i><i style="--amp:.61"></i>
+          <i style="--amp:.32"></i><i style="--amp:.45"></i><i style="--amp:.22"></i>
+          <i style="--amp:.29"></i><i style="--amp:.13"></i>
+        </div>
+        <img class="voice-scene__remote" src="assets/rc003-remote.webp" width="305" height="1240"
+          alt="小米蓝牙遥控器 2 Pro 正面" fetchpriority="high">
+        <figcaption class="voice-scene__output">
+          <span class="voice-scene__label">转写结果</span>
+          <span class="voice-scene__text">把周五的会议改到上午十点。<span aria-hidden="true" class="voice-scene__cursor"></span></span>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="flow shell" id="how" aria-labelledby="how-title">
+      <div class="section-heading" data-reveal>
+        <h2 id="how-title">从声音到文字</h2>
+        <p>遥控器音频通过蓝牙直传，内嵌模式无需虚拟声卡。</p>
+      </div>
+      <ol class="flow__steps" data-reveal>
+        <li>
+          <span class="flow__number" aria-hidden="true">01</span>
+          <h3>开始说话</h3>
+          <p>按住遥控器语音键，或用电脑麦克风配合录音快捷键。</p>
+        </li>
+        <li>
+          <span class="flow__number" aria-hidden="true">02</span>
+          <h3>识别与整理</h3>
+          <p>选定的引擎负责转写，AI 整理、热词和替换规则按需启用。</p>
+        </li>
+        <li>
+          <span class="flow__number" aria-hidden="true">03</span>
+          <h3>松手填入</h3>
+          <p>文字写入当前输入框。开启上下文感知后，也能对选区口述指令。</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="product shell" id="preview" aria-labelledby="preview-title">
+      <div class="product__layout">
+        <div class="product__info" data-reveal>
+          <h2 id="preview-title">为遥控器<br>设定按键动作</h2>
+          <p>给 RC003 的九个可识别按键设置快捷键或编辑动作。需要腾出双手时，切到免提模式，用电脑麦克风录音。</p>
+          <div class="preview-tabs" data-preview-tabs role="tablist" aria-label="桌面应用界面" hidden>
+            <button id="tab-buttons" type="button" role="tab" aria-controls="panel-buttons" aria-selected="true">按键映射</button>
+            <button id="tab-connection" type="button" role="tab" aria-controls="panel-connection" aria-selected="false" tabindex="-1">设备连接</button>
+          </div>
+        </div>
+
+        <div class="product__media" data-reveal>
+          <figure class="preview" id="panel-buttons" data-preview-panel>
+            <img src="assets/buttons.png" width="1770" height="1200" alt="声枢桌面应用的按键映射界面" decoding="async" fetchpriority="low">
+            <figcaption>
+              <span>按键映射 · 单击、双击和长按可以分别设置</span>
+              <a href="assets/buttons.png" aria-label="查看按键映射大图">查看大图 <span aria-hidden="true">↗</span></a>
+            </figcaption>
+          </figure>
+          <figure class="preview" id="panel-connection" data-preview-panel>
+            <img src="assets/connection.png" width="1770" height="1200" alt="声枢的设备连接与语音工具设置界面" decoding="async" fetchpriority="low">
+            <figcaption>
+              <span>设备连接 · 选择蓝牙遥控器与录音方式</span>
+              <a href="assets/connection.png" aria-label="查看设备连接大图">查看大图 <span aria-hidden="true">↗</span></a>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="engines shell" aria-labelledby="engine-title">
+      <div class="engines__intro" data-reveal>
+        <h2 id="engine-title">选择适合的<br>识别方式。</h2>
+        <p>按网络条件、设备性能和数据去向，自由切换。</p>
+      </div>
+      <dl class="engines__list" data-reveal>
+        <div>
+          <dt>本地模型</dt>
+          <dd>在电脑上运行支持的 GGUF 模型，可选择计算后端与显卡。</dd>
+        </div>
+        <div>
+          <dt>云 API</dt>
+          <dd>连接豆包、千问、OpenAI 等供应商，也可以填写兼容接口。</dd>
+        </div>
+        <div>
+          <dt>自部署服务</dt>
+          <dd>将客户端连接到自己的 SayIt 服务，使用指定的识别环境。</dd>
+        </div>
+      </dl>
+    </section>
+
+    <section class="get shell" aria-labelledby="get-title" data-reveal>
+      <div>
+        <h2 id="get-title">在 Windows 上使用声枢</h2>
+        <p>支持 Windows 10 1809 及以上版本（x64），提供安装包和便携版。</p>
+      </div>
+      <a class="download" href="https://github.com/techdou/VoiceHub/releases/latest">
+        下载 Windows 版 <span class="download__icon" aria-hidden="true">↓</span>
+      </a>
+    </section>
+  </main>
+
+  <footer class="site-footer shell">
+    <div>
+      <a class="brand" href="#top">
+        <img src="assets/logo.svg" width="30" height="30" alt="">
+        <span>声枢 <span class="brand__en">VoiceHub</span></span>
+      </a>
+      <p>小米遥控器为小米公司产品，本项目与其无隶属关系。</p>
     </div>
-    <div class="card">
-      <h3>免提 / 按住，录音键一键切换</h3>
-      <p>录音键默认按住说话（蓝牙直传）；切换免提后按一下开始、再按结束，经系统麦克风收音。长录音超过固件 60 秒上限自动断点续接，识别不断。</p>
-    </div>
-    <div class="card">
-      <h3>完整的遥控器映射</h3>
-      <p>九个实体键（含电源、TV、左右键）绑定单击 / 双击 / 长按三槽动作，改动即时生效；内置删除整行等编辑动作，按键统计、语音历史与链路自检一应俱全。</p>
-    </div>
-    <div class="card">
-      <h3>AI 整理与文本填入</h3>
-      <p>转写结果可经 AI 润色整理后填入输入框；开启上下文感知后，选中长文说一句指令即可总结、解释或翻译，只读内容以悬浮窗卡片展示。支持自定义指令、热词与替换规则。</p>
-    </div>
-  </div>
-</section>
-
-<section class="wrap" id="screenshots">
-  <h2>界面</h2>
-  <div class="shots">
-    <figure class="shot">
-      <img src="assets/buttons.png" alt="按键映射页" loading="lazy" />
-      <figcaption>按键映射：遥控器实物画布，逐键配置动作与按住说话。</figcaption>
-    </figure>
-    <figure class="shot">
-      <img src="assets/connection.png" alt="设备连接页" loading="lazy" />
-      <figcaption>设备连接：蓝牙设备列表一键连接，录音键模式一键切换。</figcaption>
-    </figure>
-  </div>
-</section>
-
-<footer>
-  <div class="wrap">
-    <p>声枢 VoiceHub 按 <a href="https://github.com/techdou/VoiceHub/blob/main/LICENSE">GPL-3.0 / AGPL-3.0</a> 分发，
-    内嵌 <a href="https://github.com/crosswk/SayIt">SayIt</a> 语音工作区，识别底座基于
-    <a href="https://github.com/ggerganov/whisper.cpp">whisper.cpp</a> 与
-    <a href="https://github.com/snakers4/silero-vad">Silero VAD</a>。
-    仅支持 Windows 10 1809+（x64）。小米遥控器为其所属公司的产品，本项目与其无隶属关系。</p>
-  </div>
-</footer>
-
+    <nav aria-label="项目链接">
+      <a href="https://github.com/techdou/VoiceHub#readme">使用说明</a>
+      <a href="https://github.com/techdou/VoiceHub/issues">反馈问题</a>
+      <a href="https://github.com/techdou/VoiceHub/blob/main/vendor/sayit/LICENSE">AGPL-3.0</a>
+    </nav>
+  </footer>
 </body>
 </html>
