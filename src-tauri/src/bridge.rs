@@ -6,7 +6,7 @@
 //! - 电源线程 → InternalEvent::Power → 唤醒重连
 //! - 手势 tick 线程（15ms）→ 单击窗口/长按判定推进
 //! 可变共享状态集中在 `BridgeInner`（单把互斥锁；事件频率下无争用压力），
-//! UI 状态经 AppHandle emit 推给前端。
+//! UI 状态经 `EventSink`（生产环境是 Tauri 的 emit）推给前端。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::channel;
@@ -63,10 +63,27 @@ struct BridgeInner {
     hold_active: std::collections::HashSet<RemoteButton>,
 }
 
+/// Bridge 向外发事件的出口。抽成接口是为了让状态机能脱离 Tauri 和设备来测
+/// （见 `remote_voice_tests`）：生产环境是 [`AppSink`]，测试里换成记录器。
+trait EventSink: Send + Sync {
+    fn emit(&self, event: &str, payload: serde_json::Value);
+}
+
+struct AppSink(AppHandle);
+
+impl EventSink for AppSink {
+    fn emit(&self, event: &str, payload: serde_json::Value) {
+        let _ = self.0.emit(event, payload);
+    }
+}
+
 pub struct Bridge {
     inner: Mutex<BridgeInner>,
     pub store: Arc<Store>,
-    pub app: AppHandle,
+    /// Tauri 句柄，只给刷新托盘、开机自启、引擎快捷键钩子这三件事用；发事件一律走 `sink`。
+    /// 测试里没有 Tauri，所以是 `None`——那三条路径测试不走。
+    app: Option<AppHandle>,
+    sink: Arc<dyn EventSink>,
     pub ble: BleRuntime,
     pub audio: AudioRuntime,
     voice_generation: AtomicU64,
@@ -89,8 +106,43 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Bridge {
+    /// 只组装状态，不起监视线程、不碰设备：`start` 走这里，测试也走这里。
+    fn assemble(
+        app: Option<AppHandle>,
+        sink: Arc<dyn EventSink>,
+        store: Arc<Store>,
+        settings: AppSettings,
+        ble: BleRuntime,
+        audio: AudioRuntime,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(BridgeInner {
+                settings,
+                last_remote_kb_path: String::new(),
+                statistics: store.load_statistics(),
+                gesture: GestureRecognizer::new(),
+                usage_tracker: UsageTracker::default(),
+                hold_active: Default::default(),
+            }),
+            store,
+            app,
+            sink,
+            ble,
+            audio,
+            voice_generation: AtomicU64::new(0),
+            voice_started_at_ms: AtomicU64::new(0),
+            voice_active: AtomicBool::new(false),
+            voice_finishing: AtomicBool::new(false),
+            voice_lifecycle: Mutex::new(()),
+            level_packet_count: AtomicU64::new(0),
+            gate_check_tick: AtomicU64::new(0),
+            remote_voice: Mutex::new(Default::default()),
+            voice_provider: Mutex::new(None),
+            dispatcher_tx: Mutex::new(None),
+        })
+    }
+
     pub fn start(app: AppHandle, store: Arc<Store>, settings: AppSettings) -> Arc<Self> {
-        let statistics = store.load_statistics();
         let (tx, rx) = channel::<InternalEvent>();
 
         // BLE 事件转发。
@@ -109,30 +161,14 @@ impl Bridge {
         let ble_runtime = BleRuntime::new(ble_tx);
         let audio_runtime = AudioRuntime::new();
 
-        let bridge = Arc::new(Self {
-            inner: Mutex::new(BridgeInner {
-                settings,
-                last_remote_kb_path: String::new(),
-                statistics,
-                gesture: GestureRecognizer::new(),
-                usage_tracker: UsageTracker::default(),
-                hold_active: Default::default(),
-            }),
-            store: store.clone(),
-            app: app.clone(),
-            ble: ble_runtime,
-            audio: audio_runtime,
-            voice_generation: AtomicU64::new(0),
-            voice_started_at_ms: AtomicU64::new(0),
-            voice_active: AtomicBool::new(false),
-            voice_finishing: AtomicBool::new(false),
-            voice_lifecycle: Mutex::new(()),
-            level_packet_count: AtomicU64::new(0),
-            gate_check_tick: AtomicU64::new(0),
-            remote_voice: Mutex::new(Default::default()),
-            voice_provider: Mutex::new(None),
-            dispatcher_tx: Mutex::new(None),
-        });
+        let bridge = Self::assemble(
+            Some(app.clone()),
+            Arc::new(AppSink(app)),
+            store,
+            settings,
+            ble_runtime,
+            audio_runtime,
+        );
 
         // HID 监视。
         {
@@ -273,7 +309,7 @@ impl Bridge {
     }
 
     fn emit_ui(&self, event: UiEvent) {
-        let _ = self.app.emit("bridge://event", &event);
+        let _ = self.sink.emit("bridge://event", serde_json::to_value(&event).unwrap_or(serde_json::Value::Null));
     }
 
     fn handle(self: &Arc<Self>, event: InternalEvent) {
@@ -403,7 +439,7 @@ impl Bridge {
                     self.ble.set_voice_key_held(pressed);
                     if mode == VoiceKeyTriggerMode::HandsFree && pressed {
                         log::info!("voice key toggled hands-free recording (mode=handsfree)");
-                        let _ = self.app.emit(
+                        let _ = self.sink.emit(
                             "toggle-hands-free",
                             serde_json::json!({ "source": "voicehub-remote" }),
                         );
@@ -435,7 +471,7 @@ impl Bridge {
         }
         drop(inner);
         for event_name in ptt_events {
-            let _ = self.app.emit(event_name, serde_json::json!({ "source": "voicehub-remote" }));
+            let _ = self.sink.emit(event_name, serde_json::json!({ "source": "voicehub-remote" }));
         }
         for (button, gesture) in gestures {
             self.dispatch_gesture(button, gesture);
@@ -555,21 +591,55 @@ impl Bridge {
             if !self.voice_active.load(Ordering::Relaxed) || self.voice_finishing.load(Ordering::Relaxed) { return; }
             let level = voicehub_core::pcm::measure(&samples);
             let direct = lock(&self.voice_provider).as_ref().is_some_and(|(_, p)| p.kind == voicehub_core::provider::ProviderKind::SayIt);
+            let mut vanished = false;
             if direct {
                 if !lock(&self.remote_voice).push(generation, &samples) {
-                    // 会话已销毁（renderer reload 换 client / 30s 未确认过期 / 主动拒绝）：
+                    // 会话已销毁（renderer reload 换 client / 30s 未确认过期）：
                     // 不复位的话 UI 一直显示"录音中"、后续音频全部静默丢失。
+                    // 内嵌引擎主动放弃会话走 abandon_remote_voice，不经过这里。
                     log::warn!("remote voice session vanished; abandoning generation={generation}");
                     events.push(self.reset_voice_locked("Remote recorder session was reset"));
+                    vanished = true;
                 }
             } else {
                 let _ = self.audio.enqueue_samples(generation, samples);
             }
-            if self.level_packet_count.fetch_add(1, Ordering::Relaxed).is_multiple_of(4) {
+            // 复位已经报了「已停止」。再按节流补一条「录音中」，界面会一直停在录音状态，
+            // 直到下一次会话——而且此时 provider 已经清掉，正常松键也不会再补发「已停止」。
+            if !vanished && self.level_packet_count.fetch_add(1, Ordering::Relaxed).is_multiple_of(4) {
                 events.push(UiEvent::VoiceState { recording: true, level: level.rms });
             }
         }
         for event in events { self.emit_ui(event); }
+    }
+
+    /// 内嵌引擎不再认领某一代直传会话：录音被取消、出错、启动被拒，或已正常排空。
+    ///
+    /// 只结束这一代的语音状态。与 `reset_voice_locked` 的区别是刻意的——那是给「遥控器断连 /
+    /// 系统挂起」准备的重型复位：重置 HID 差分与手势状态，并给每个按住的 PTT 键补发 `ptt-up`。
+    /// 这里遥控器还在线、按键往往还按着：补发的 `ptt-up` 会进入引擎随后开始的键盘录音并把它
+    /// 停掉，被清空的差分基线还会吞掉其它映射键的释放沿。
+    ///
+    /// 不属于当前这一代的 id（迟到的拒绝、已结束的旧会话）只释放缓冲，不动任何状态。
+    pub fn abandon_remote_voice(self: &Arc<Self>, id: u64) {
+        let event = {
+            let _lifecycle = lock(&self.voice_lifecycle);
+            lock(&self.remote_voice).release(id);
+            let direct = lock(&self.voice_provider)
+                .as_ref()
+                .is_some_and(|(_, p)| p.kind == voicehub_core::provider::ProviderKind::SayIt);
+            if !direct
+                || !self.voice_active.load(Ordering::Relaxed)
+                || self.voice_generation.load(Ordering::Relaxed) != id
+            {
+                return;
+            }
+            *lock(&self.voice_provider) = None;
+            self.voice_active.store(false, Ordering::Relaxed);
+            log::info!("voice abandoned by the embedded recorder generation={id}");
+            UiEvent::VoiceState { recording: false, level: 0.0 }
+        };
+        self.emit_ui(event);
     }
 
     /// 复位语音会话（必须在持有 voice_lifecycle 锁时调用）。
@@ -587,7 +657,7 @@ impl Bridge {
             inner.usage_tracker = UsageTracker::default();
         }
         for _ in 0..held_ptt {
-            let _ = self.app.emit("ptt-up", serde_json::json!({ "source": "voicehub-remote" }));
+            let _ = self.sink.emit("ptt-up", serde_json::json!({ "source": "voicehub-remote" }));
         }
         self.voice_generation.fetch_add(1, Ordering::Relaxed);
         self.voice_active.store(false, Ordering::Relaxed);
@@ -634,7 +704,7 @@ impl Bridge {
                     self.voice_active.store(false, Ordering::Relaxed);
                     *lock(&self.voice_provider) = None;
                     drop(_lifecycle);
-                    let _ = self.app.emit("voicehub-voice-error", "上一段录音正在处理，请稍后重试");
+                    let _ = self.sink.emit("voicehub-voice-error", serde_json::json!("上一段录音正在处理，请稍后重试"));
                     return None;
                 }
             } else {
@@ -853,7 +923,9 @@ impl Bridge {
             self.sync_autostart(settings.launch_at_login);
         }
         if language_changed {
-            crate::refresh_tray_menu(&self.app);
+            if let Some(app) = &self.app {
+                crate::refresh_tray_menu(app);
+            }
         }
         if voice_mode_changed {
             // 录音键触发模式热切换：ble 层立即生效（免提压流 / 按住直传）。
@@ -864,10 +936,12 @@ impl Bridge {
         }
         if engine_hooks_changed {
             // 语音工具切进/切出内嵌引擎：引擎快捷键钩子随之启停。
-            voicehub_sayit::set_hotkey_hooks_enabled(
-                &self.app,
-                settings.provider.kind == voicehub_core::provider::ProviderKind::SayIt,
-            );
+            if let Some(app) = &self.app {
+                voicehub_sayit::set_hotkey_hooks_enabled(
+                    app,
+                    settings.provider.kind == voicehub_core::provider::ProviderKind::SayIt,
+                );
+            }
         }
         // 映射变化即同步 tracked 键接管集（Home/菜单配置了动作或 PTT 即接管）。
         key_gate::set_tracked_keys(tracked_mask(&settings));
@@ -878,7 +952,8 @@ impl Bridge {
     /// disable 前先查状态：快捷方式本就不存在时 disable 会报 os error 2，属幂等场景而非故障。
     fn sync_autostart(self: &Arc<Self>, enable: bool) {
         use tauri_plugin_autostart::ManagerExt;
-        let autolaunch = self.app.autolaunch();
+        let Some(app) = &self.app else { return; };
+        let autolaunch = app.autolaunch();
         if !enable && !autolaunch.is_enabled().unwrap_or(false) {
             return;
         }
@@ -1098,5 +1173,180 @@ mod tests {
         for field in ["button", "gesture", "action", "ok"] {
             assert!(receipt.get(field).is_some(), "ActionReceipt 缺 {field} 字段");
         }
+    }
+}
+
+/// 遥控直传的状态机，脱离 Tauri 和设备来测：只组装状态，按下 / 采样 / 放弃 / 松开都直接调。
+/// 事件出口换成记录器，断言的是「宿主对外说了什么、动了什么」——前端测试里的假宿主看不到这一段。
+#[cfg(test)]
+mod remote_voice_tests {
+    use super::*;
+    use crate::remote_voice::Packet;
+    use voicehub_core::provider::ProviderKind;
+
+    /// 记录 Bridge 发出去的每一条事件。
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<(String, serde_json::Value)>>);
+
+    impl EventSink for Recorder {
+        fn emit(&self, event: &str, payload: serde_json::Value) {
+            lock(&self.0).push((event.to_string(), payload));
+        }
+    }
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        bridge: Arc<Bridge>,
+        events: Arc<Recorder>,
+    }
+
+    /// 内嵌直传 Provider。它的开始 / 停止触发都是「无动作」，所以测试无论走进哪条路径，
+    /// 都不会往桌面上注入按键。
+    fn direct_bridge(tag: &str) -> Fixture {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|passed| passed.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("vh-bridge-{tag}-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = AppSettings::default();
+        settings.provider.kind = ProviderKind::SayIt;
+        let (ble_tx, _ble_rx) = channel::<BleEvent>();
+        let events = Arc::new(Recorder::default());
+        let bridge = Bridge::assemble(
+            None,
+            events.clone(),
+            Arc::new(Store::new(&dir)),
+            settings,
+            BleRuntime::new(ble_tx),
+            AudioRuntime::new(),
+        );
+        Fixture { dir, bridge, events }
+    }
+
+    impl Fixture {
+        /// 发给 UI 的录音状态，按先后顺序折叠连续重复：true = 「录音中」。
+        /// 按下时发一次、电平节流又发一次，原始序列里「录音中」会连续出现，这里只看状态变化。
+        fn recording_states(&self) -> Vec<bool> {
+            let mut states: Vec<bool> = Vec::new();
+            for (_, payload) in &*lock(&self.events.0) {
+                let Some(recording) = payload.get("recording").and_then(serde_json::Value::as_bool) else { continue };
+                if states.last() != Some(&recording) {
+                    states.push(recording);
+                }
+            }
+            states
+        }
+
+        fn sent(&self, name: &str) -> usize {
+            lock(&self.events.0).iter().filter(|(event, _)| event == name).count()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// 内嵌引擎放弃会话（Esc 取消、出错、启动被拒）之后，遥控器往往还按着、还在发音频。
+    /// 迟到的音频必须直接丢掉：不能触发断连复位（它 会清掉 HID 差分、给按住的键补发 ptt-up），
+    /// 也不能再报「录音中」——provider 已经清掉，正常松键不会再补「已停止」，界面会一直停在录音状态。
+    #[test]
+    fn audio_after_an_abandon_is_dropped_without_resetting_the_remote() {
+        let f = direct_bridge("abandon");
+        let bridge = &f.bridge;
+        let generation = bridge.on_voice_started(1).expect("the press starts a session");
+        // 另一个映射键此刻按住：断连复位会把它当成「没有释放沿的 PTT」，补发 ptt-up。
+        lock(&bridge.inner).hold_active.insert(RemoteButton::Home);
+        bridge.on_voice_samples(vec![1, 2, 3], None);
+        // 对齐电平节流点（每 4 包发一次）：复位那一包恰逢节流点时，守卫删掉就会多出一条「录音中」。
+        for _ in 0..3 {
+            bridge.on_voice_samples(vec![9; 32], None);
+        }
+        assert_eq!(f.recording_states(), [true]);
+
+        bridge.abandon_remote_voice(generation);
+        bridge.on_voice_samples(vec![4, 5, 6], Some(generation));
+        // 足够跨过若干个电平节流周期。
+        for _ in 0..12 {
+            bridge.on_voice_samples(vec![7; 160], None);
+        }
+
+        assert!(!bridge.voice_active.load(Ordering::Relaxed));
+        assert_eq!(f.recording_states(), [true, false], "one stop, and no \"recording\" after it");
+        assert_eq!(f.sent("ptt-up"), 0, "no release edge may be injected");
+        assert!(
+            lock(&bridge.inner).hold_active.contains(&RemoteButton::Home),
+            "the HID state of the remote must not be reset"
+        );
+        assert!(bridge.poll_remote_voice().is_none(), "the abandoned buffer is gone");
+    }
+
+    /// 放弃之后松开遥控器：那次松开属于已经结束的一代，不该动任何状态；再按一下是新的一代。
+    #[test]
+    fn after_an_abandon_the_release_is_ignored_and_the_next_press_starts_a_new_generation() {
+        let f = direct_bridge("repress");
+        let first = f.bridge.on_voice_started(1).unwrap();
+        f.bridge.abandon_remote_voice(first);
+        f.bridge.on_voice_stopped(1, Some(first));
+
+        let second = f.bridge.on_voice_started(1).expect("a new press must be accepted");
+        assert!(second > first, "the abandoned generation is never reused");
+        f.bridge.on_voice_samples(vec![1, 1], None);
+        f.bridge.on_voice_stopped(1, Some(second));
+
+        assert_eq!(f.recording_states(), [true, false, true, false]);
+        assert!(f.sent("ptt-up") == 0);
+        assert!(
+            matches!(f.bridge.poll_remote_voice(), Some(Packet::Start { id }) if id == second),
+            "the second session's audio is waiting for the recorder"
+        );
+    }
+
+    /// 迟到的拒绝（上一代的 id）只释放它自己的缓冲，不能结束当前这一代。
+    #[test]
+    fn a_stale_abandon_only_releases_its_own_buffer() {
+        let f = direct_bridge("stale");
+        let first = f.bridge.on_voice_started(1).unwrap();
+        f.bridge.on_voice_stopped(1, Some(first));
+        // 正常收尾后由内嵌引擎在排空后释放缓冲。
+        lock(&f.bridge.remote_voice).release(first);
+        let second = f.bridge.on_voice_started(1).unwrap();
+
+        f.bridge.abandon_remote_voice(first);
+
+        assert!(f.bridge.voice_active.load(Ordering::Relaxed), "the current session is untouched");
+        assert!(lock(&f.bridge.voice_provider).is_some());
+        assert_eq!(f.recording_states(), [true, false, true]);
+        assert!(matches!(f.bridge.poll_remote_voice(), Some(Packet::Start { id }) if id == second));
+    }
+
+    /// 会话因为别的原因消失（页面重载换了 client）：这条仍然走断连复位，但报完「已停止」之后
+    /// 不能再按节流补一条「录音中」。
+    #[test]
+    fn a_vanished_session_is_reset_once_and_not_reported_as_recording_again() {
+        let f = direct_bridge("vanished");
+        let bridge = &f.bridge;
+        let generation = bridge.on_voice_started(1).unwrap();
+        // 先喂 4 包：让复位那一包恰好落在电平节流点（fetch_add 返回 4）——守卫删掉时，
+        // 复位那一包会多出一条「录音中」，界面从「已停止」跳回「录音中」。
+        for _ in 0..4 {
+            bridge.on_voice_samples(vec![1], None);
+        }
+        {
+            // 页面重载：client 变了，旧会话作废。
+            let mut voice = lock(&bridge.remote_voice);
+            voice.attach("page-a");
+            voice.attach("page-b");
+        }
+        bridge.on_voice_samples(vec![2], None);
+        for _ in 0..12 {
+            bridge.on_voice_samples(vec![7; 160], None);
+        }
+
+        assert_eq!(f.recording_states(), [true, false]);
+        assert!(!bridge.voice_active.load(Ordering::Relaxed));
+        assert_eq!(bridge.voice_generation.load(Ordering::Relaxed), generation + 1);
     }
 }

@@ -67,7 +67,7 @@ pub fn model_info() -> Option<ModelInfo> {
     let info = local_info()?;
     Some(ModelInfo { id: info.id, name: info.name, description: "Custom local GGUF".into(),
         model_type: info.model_type, total_size_bytes: info.total_size_bytes,
-        languages: vec![], sources: vec![], archive_url: None, speed: 0.0, accuracy: 0.0,
+        languages: vec![], sources: vec![], speed: 0.0, accuracy: 0.0,
         recommended: false, memory_mb: 0, languages_label: String::new(), quant: String::new(), featured: true })
 }
 

@@ -4,6 +4,12 @@ import { addRuntimeEvent } from '../debugLog'
 import { getSetting } from '../store'
 import { clampSec } from '../timeModel'
 import {
+  DEFAULT_CUSTOM_WAVE,
+  normalizeCustomWave,
+  normalizeWaveTheme,
+  type CustomWaveColors,
+} from '@/lib/overlayWaveColors'
+import {
   formatRecordingLimit,
   OVERLAY_WIDTH_PRESETS,
   type OverlayCommonPayload,
@@ -30,6 +36,9 @@ type OverlayVisualState =
  * 自动消失，所以正常生命周期只能靠这里续。
  */
 const CARD_KEEPALIVE_INTERVAL_MS = 8000
+
+/** listening 补位定时器的间隔与阈值。取值原因见 startListeningTicker。 */
+const LISTENING_TICKER_IDLE_MS = 250
 
 /**
  * 失败卡的可见时长。
@@ -62,13 +71,6 @@ interface MicSourceHint {
 
 const MIC_SOURCE_HINT_DURATION_MS = 3000
 
-function normalizeTheme(value: unknown): OverlayWaveTheme {
-  if (value === 'black-white' || value === 'black-blue' || value === 'black-rainbow') {
-    return value
-  }
-  return 'black-blue'
-}
-
 function normalizeWidthPreset(value: unknown): OverlayWidthPreset {
   if (value === 'short' || value === 'medium' || value === 'long') return value
   return 'long'
@@ -76,6 +78,7 @@ function normalizeWidthPreset(value: unknown): OverlayWidthPreset {
 
 export class OverlayService {
   private theme: OverlayWaveTheme = 'black-rainbow'
+  private customWave: CustomWaveColors = DEFAULT_CUSTOM_WAVE
   private showDuration = true
   private readySoundEnabled = true
   private widthPreset: OverlayWidthPreset = 'medium'
@@ -122,13 +125,15 @@ export class OverlayService {
   constructor(private readonly getElapsedSec: () => number) { }
 
   async refreshSettings() {
-    this.theme = normalizeTheme(await getSetting('overlayWaveTheme', 'black-rainbow'))
+    this.theme = normalizeWaveTheme(await getSetting('overlayWaveTheme', 'black-rainbow'), 'black-blue')
+    this.customWave = normalizeCustomWave(await getSetting('overlayWaveCustom', DEFAULT_CUSTOM_WAVE))
     this.showDuration = Boolean(await getSetting('overlayShowDuration', true))
     this.readySoundEnabled = Boolean(await getSetting('readySoundEnabled', true))
     this.widthPreset = normalizeWidthPreset(await getSetting('overlayWidth', 'medium'))
   }
 
   private readySoundCtx: AudioContext | null = null
+  private readyTonesPlaying = 0
 
   private playReadySound() {
     if (!this.readySoundEnabled) return
@@ -160,6 +165,17 @@ export class OverlayService {
       gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15)
       osc.start(ctx.currentTime)
       osc.stop(ctx.currentTime + 0.15)
+      // 播完就把 AudioContext 挂起。一个处于 running 的 AudioContext 哪怕什么都不播，
+      // 渲染进程和音频服务进程也会每 10ms 跑一次音频图：2026-10 实测空闲 20 秒多耗约 360ms CPU
+      // （约 1.8% 个核），而且从第一次录音起一直耗到退出 —— 正式版「用久了空闲 CPU 变高」就是它。
+      // 下次播放前 playReadySound 会先 resume。计数是为了上一声没播完时别把下一声掐掉。
+      this.readyTonesPlaying++
+      osc.onended = () => {
+        this.readyTonesPlaying = Math.max(0, this.readyTonesPlaying - 1)
+        if (this.readyTonesPlaying === 0 && ctx.state === 'running') {
+          ctx.suspend().catch(() => { /* ignore */ })
+        }
+      }
     } catch { /* ignore */ }
   }
 
@@ -167,6 +183,7 @@ export class OverlayService {
     const cfg = OVERLAY_WIDTH_PRESETS[this.widthPreset]
     return {
       theme: this.theme,
+      customWave: this.customWave,
       showDuration: this.showDuration,
       baseWidth: cfg.windowWidth,
       barCount: cfg.barCount,
@@ -300,9 +317,20 @@ export class OverlayService {
     // 采集链路已经成功启动时立刻发布 listening；不要再为 ticker 的首个 33ms
     // 人为保留 waiting。PCM 随后仍通过 pushListeningBars 驱动真实波形。
     this.pushListeningBars(undefined, true)
+    // 有 PCM 时波形那一路（pushListeningBars）已经按 33ms 带着计时和流式文本在发了，
+    // 这里只在很久没人发过时补位（采集卡住、还没收到第一帧）。原来两路各自 33ms，
+    // 合起来每秒约 60 次 IPC 和 60 次悬浮窗重渲染，画面却只需要 30 帧。
+    //
+    // 补位阈值必须明显大于波形那一路的 33ms 节流：两者共用 lastFrameAt，阈值若也是 33ms，
+    // 这个 33ms 的定时器每轮都刚好过线、先把名额拿走，而它发的帧不带 bars，
+    // 波形帧全被节流丢掉（0.2.3 悬浮窗波形掉帧，issue #90）。
+    // 补位只为推进秒表（一秒才变一次），250ms 足够；间隔同步放大，免得每秒空转 30 次。
     this.tickerId = setInterval(() => {
+      const now = Date.now()
+      if (now - this.lastFrameAt < LISTENING_TICKER_IDLE_MS) return
+      this.lastFrameAt = now
       void bridge.updateOverlay(this.listeningPayload())
-    }, 33)
+    }, LISTENING_TICKER_IDLE_MS)
   }
 
   /** 设置本次录音是否开启流式实时显示（录音开始时调用）。开启后气泡从一开始就显示占位。 */
@@ -336,12 +364,17 @@ export class OverlayService {
     void bridge.updateOverlay(this.listeningPayload({ bars }))
   }
 
-  showThinking(elapsedSec: number, token = 0) {
+  /**
+   * @param options.ai 这次处理会走 AI 整理（按本次的 aiPolicy.allowCall，不按开关：
+   *   开关开着但录音短于门槛时并不整理，那时显示「AI 整理中」就是假的）。
+   */
+  showThinking(elapsedSec: number, token = 0, options: { ai?: boolean } = {}) {
     this.currentState = 'thinking'
     // PTT Lab 也复用 thinking 动画，但没有真实录音代次；token=0 时只显示，绝不吞全局 Esc。
     this.enterTransientState(token > 0 ? 'cancel_processing' : 'off', token)
     void bridge.updateOverlay({
       state: 'thinking',
+      ...(options.ai && { thinkingAi: true }),
       elapsedSec: clampSec(elapsedSec),
       ...this.getMicSourceHintPayload(),
       ...this.getCommonPayload(),
@@ -378,11 +411,13 @@ export class OverlayService {
     }))
   }
 
-  /** Show "no signal detected" warning（持续无输入意味着设备不可用，使用红色高警） */
-  showNoSignalWarning() {
+  /** Show "no signal detected" warning（持续无输入意味着设备不可用，使用红色高警）。
+   *  打开的是虚拟声卡时直接说出来：「未检测到声音」会把人引去查麦克风线和静音键，
+   *  而真正要做的是换设备。 */
+  showNoSignalWarning(options: { virtualMic?: boolean } = {}) {
     if (this.activeWarning) return
     void bridge.updateOverlay(this.listeningPayload({
-      warning: t('overlay.warnNoSignal'),
+      warning: t(options.virtualMic ? 'overlay.warnNoSignalVirtual' : 'overlay.warnNoSignal'),
       warningTone: 'error',
     }))
   }
@@ -448,19 +483,23 @@ export class OverlayService {
 
   /**
    * 划词讲解结果卡（VoiceHub）：Markdown 渲染、无自动隐藏（阅读场景驻留，
-   * Esc/按钮关闭）。走 0.2.2 统一卡片生命周期（续期 + Ctrl+C 热键 +
-   * dismiss 回报），与 fallback 卡同款——界面侧（Overlay.tsx）按同一协议
-   * 消费 onCardHotkey 与 notifyCardDismissed。
+   * Esc/按钮关闭）。走统一卡片生命周期（续期 + Ctrl+C 热键 + dismiss 回报），
+   * 与 fallback 卡同款——界面侧（Overlay.tsx）按同一协议消费 onCardHotkey 与
+   * notifyCardDismissed。
    */
   showMarkdownResult(markdown: string, token = 0) {
     this.currentState = 'result'
     this.clearMicSourceHint()
     // 上游惯例：每个 show* 先清旧 fallback 定时器——否则前一张 fallback 卡
-    // 的 10s 自动隐藏可能中途把驻留的 result 卡一起藏掉。
+    // 的自动隐藏可能中途把驻留的 result 卡一起藏掉。
     this.clearFallbackHideTimer()
     void bridge.presentOverlay({
       state: 'result',
       resultMarkdown: markdown,
+      // 与 fallback 卡一致：原生侧的 Ctrl+C / Esc 接管是按 token 注册的。悬浮窗拿不到同一个
+      // token，就会丢弃按键事件（用户按 Ctrl+C 既不复制、也不交还给原程序），点 ✕ 的关闭
+      // 回报也会因代次不符被拒，续期定时器于是不断把按键接管重新注册回来。
+      cardToken: token,
       ...this.getCommonPayload(),
     })
     this.beginCardLifecycle(token, 'dismiss_fallback', ['copy'], { autoHide: false })

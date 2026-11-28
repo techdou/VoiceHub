@@ -4,7 +4,7 @@ use super::types::*;
 use super::{
     ai_ollama, ai_openai_compat, asr_doubao, asr_doubao_stream, asr_gemini, asr_gemini_live,
     asr_groq, asr_mimo, asr_openai_chat_audio, asr_openai_compat, asr_openai_realtime,
-    asr_openrouter, asr_qwen, asr_qwen_audio_stream, asr_qwen_omni,
+    asr_openrouter, asr_qwen, asr_qwen_audio_stream, asr_qwen_omni, asr_qwen_realtime,
 };
 use crate::error_protocol;
 
@@ -18,7 +18,8 @@ pub async fn cloud_polish(request: CloudPolishRequest) -> Result<AiResult, Strin
         //
         // ⚠️ 这个清单是白名单：前端 AI_PROVIDERS 里新增一家却漏了这里，用户会拿到
         // 「Unknown AI provider: xxx」，而那句话看不出问题在路由层。两处必须一起改。
-        "openai_compat" | "deepseek" | "doubao" | "qwen" | "mimo" | "groq" | "zhipu" => {
+        "openai_compat" | "deepseek" | "doubao" | "qwen" | "mimo" | "groq" | "zhipu"
+        | "openrouter" => {
             ai_openai_compat::polish(
                 &request.text,
                 config,
@@ -49,7 +50,8 @@ pub async fn test_ai_connection(config: AiProviderConfig) -> Result<TestResult, 
     match config.provider.as_str() {
         // 与 cloud_polish 的清单必须一致：只加一处会出现「测试通了但校对报未知供应商」
         // 或者反过来，两种都很难从错误信息看出是路由问题。
-        "openai_compat" | "deepseek" | "doubao" | "qwen" | "mimo" | "groq" | "zhipu" => {
+        "openai_compat" | "deepseek" | "doubao" | "qwen" | "mimo" | "groq" | "zhipu"
+        | "openrouter" => {
             Ok(ai_openai_compat::test_connection(&config).await)
         }
         "ollama" => Ok(ai_ollama::test_connection(&config).await),
@@ -58,6 +60,18 @@ pub async fn test_ai_connection(config: AiProviderConfig) -> Result<TestResult, 
             format!("Unknown AI provider: {}", other),
         )),
     }
+}
+
+/// 同 cloud_transcribe，但音频以原始 PCM 字节发过来（见 ipc_body）。
+///
+/// 各家接口本身要 base64（JSON 请求体），所以在这里转：Rust 转 10 MB 是几毫秒，
+/// 网页里那个逐字节拼字符串的转码要 0.7 秒，还跑在主窗主线程上。
+#[tauri::command]
+pub async fn cloud_transcribe_raw(request: tauri::ipc::Request<'_>) -> Result<AsrResult, String> {
+    use base64::Engine;
+    let (mut meta, pcm): (CloudTranscribeRequest, Vec<u8>) = crate::ipc_body::split_framed(&request)?;
+    meta.audio_b64 = base64::engine::general_purpose::STANDARD.encode(&pcm);
+    cloud_transcribe(meta).await
 }
 
 /// 云端 ASR 转写（Tauri command）
@@ -83,8 +97,20 @@ pub async fn cloud_transcribe(request: CloudTranscribeRequest) -> Result<AsrResu
             )
             .await
         }
-        "qwen" | "aliyun" | "qwen_realtime" => {
+        "qwen" | "aliyun" => {
             asr_qwen::transcribe(
+                &request.audio_b64,
+                request.sample_rate,
+                config,
+                &request.hotwords,
+            )
+            .await
+        }
+        // qwen3-asr-flash-realtime 关掉实时字幕、或流式没连上时的录完再发。
+        // ⚠️ 别并回上面那个分支：asr_qwen 的模型写死 qwen3-asr-flash，用户选 realtime
+        // 却被另一个模型识别、计费，界面上看不出来（2026-10 用户反馈后才发现）。
+        "qwen_realtime" => {
+            asr_qwen_realtime::transcribe(
                 &request.audio_b64,
                 request.sample_rate,
                 config,
@@ -157,7 +183,7 @@ pub async fn cloud_transcribe(request: CloudTranscribeRequest) -> Result<AsrResu
         // 别看着都叫「OpenAI 兼容」就并过去（地址、请求体、响应形状全不一样）。
         // qwen_chat_audio 地址内置为百炼（qwen3.8-omni-flash 走这条）；
         // openai_chat_audio 是 asr_openai_compat 分发下来的内部 key。
-        "qwen_chat_audio" | "openai_chat_audio" => {
+        "qwen_chat_audio" | "openai_chat_audio" | "openai_chat_audio_standard" => {
             asr_openai_chat_audio::transcribe(
                 &request.audio_b64,
                 request.sample_rate,
@@ -233,7 +259,8 @@ pub fn dispatch_keys_for_test() -> Vec<&'static str> {
 /// 而这行常量定义本身也在同一个文件里。写全了就等于在源码里埋下第二个匹配点，
 /// 哪天这行挪到 `cloud_transcribe` 上面去，截出来的就是这行所在的位置。
 #[cfg(test)]
-const CLOUD_TRANSCRIBE_SIGNATURE: &str = concat!("pub async fn ", "cloud_transcribe");
+// 带上左括号：同文件里还有 cloud_transcribe_raw，只按前缀找会先找到它。
+const CLOUD_TRANSCRIBE_SIGNATURE: &str = concat!("pub async fn ", "cloud_transcribe", "(");
 
 /// 截出某个顶层函数的源码片段。
 ///
@@ -253,7 +280,7 @@ fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
 /// 从一段源码里提取 match 臂上的字符串字面量 key。
 ///
 /// 只认「trim 后以 `"` 或 `|` 开头、直到出现 `=>`」的行序列，所以：
-///   · `"qwen" | "aliyun" | "qwen_realtime" => {` —— 一行抓三个；
+///   · `"qwen" | "aliyun" => {` —— 一行抓两个；
 ///   · 臂头换行写的（`"groq_whisper" | …` 换行后 `| "openai_compat_transcribe" => {`）
 ///     靠累积缓冲抓全；
 ///   · `other => Err(…)` 那条兜底臂不以引号开头，不会被抓（它不是一个分发 key）；
@@ -319,14 +346,15 @@ pub async fn test_asr_connection(config: AsrProviderConfig) -> Result<TestResult
     match config.provider.as_str() {
         "doubao" => Ok(asr_doubao::test_connection(&config).await),
         "doubao_v2" => Ok(asr_doubao_stream::test_connection(&config).await),
-        "qwen" | "aliyun" | "qwen_realtime" => Ok(asr_qwen::test_connection(&config).await),
+        "qwen" | "aliyun" => Ok(asr_qwen::test_connection(&config).await),
+        "qwen_realtime" => Ok(asr_qwen_realtime::test_connection(&config).await),
         "qwen_audio_stream" => Ok(asr_qwen_audio_stream::test_connection(&config).await),
         "qwen_omni" => Ok(asr_qwen_omni::test_connection(&config).await),
         "mimo" => Ok(asr_mimo::test_connection(&config).await),
         "groq_whisper" | "openai_transcribe" | "openai_compat_transcribe" => {
             Ok(asr_groq::test_connection(&config).await)
         }
-        "qwen_chat_audio" | "openai_chat_audio" => {
+        "qwen_chat_audio" | "openai_chat_audio" | "openai_chat_audio_standard" => {
             Ok(asr_openai_chat_audio::test_connection(&config).await)
         }
         "openai_compat" => Ok(asr_openai_compat::test_connection(&config).await),

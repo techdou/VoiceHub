@@ -1,6 +1,6 @@
 [package]
 name = "voicehub-sayit"
-version = "0.2.2"
+version = "0.2.5"
 authors = ["Liu Qianglong", "Claude"]
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -13,15 +13,12 @@ path = "src/lib.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
+# macos-private-api：macOS 上透明窗口（悬浮窗）必须开；在 Windows 上不起作用。
+tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico", "macos-private-api"] }
 tauri-plugin-shell = "2"
-tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
-tauri-plugin-fs = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
-tauri-plugin-updater = "2"
-tauri-plugin-process = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -44,20 +41,19 @@ futures-util = "0.3"
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 once_cell = "1"
 flate2 = "1"
-tar = "0.4"
-bzip2 = "0.4"
 tokio = { version = "1", features = ["rt", "macros", "time", "fs"] }
 # WebDAV 备份包要流式 PUT 上去：含音频的包能有几个 GB，整包读进 Vec<u8> 会直接把
-# 内存打满。ReaderStream 把文件转成 reqwest 能吃的 Stream，配 reqwest 的 stream feature。
+# 内存打满。ReaderStream 把文件转成 Stream，配 reqwest 的 stream feature。
 tokio-util = { version = "0.7", features = ["io"] }
 silero-vad-crs = { version = "=0.4.0", features = ["auto"] }
+
 # GGUF / ggml 本地 ASR 引擎（transcribe.cpp 的官方 Rust 绑定，MIT）。
 # dynamic-backends：各计算后端编成可 dlopen 的模块（隐含 shared，libtranscribe
 # 本身也是 DLL），运行时按 CPU 指令集挑最优的 ggml-cpu-* 模块。
-# vulkan：一个 API 覆盖 NVIDIA / AMD / Intel / 核显，没有就自动回落 CPU。
-#   构建需要 Vulkan SDK（编 SPIR-V shader）：装完要新开终端，VULKAN_SDK 不会进已运行的 shell。
-# 不带 CUDA：官方 CUDA 包 226 MB，Vulkan 已覆盖同样的硬件。
-# 注意：首次构建会用 CMake 从源码编整棵 C++ 树（约 20 分钟），之后走缓存。
+# vulkan 走下面的可选 feature（voicehub-app 的 vulkan 开关转发），不默认开启——
+# 构建需要 Vulkan SDK，CPU 回退应当开箱可用。
+# （上游 0.2.5 把它挪进了各 target 段并在 Windows 默认开 vulkan；VoiceHub 维持
+# 「CPU 默认 + vulkan 可选」的既有契约，故保留通用依赖 + feature 门控的写法。）
 transcribe-cpp = { version = "0.1.3", default-features = false, features = [
   "dynamic-backends",
 ] }
@@ -66,6 +62,13 @@ transcribe-cpp = { version = "0.1.3", default-features = false, features = [
 # Vulkan 后端走可选 feature（voicehub-app 的 vulkan 开关转发），
 # 不默认开启——构建需要 Vulkan SDK，CPU 回退应当开箱可用。
 vulkan = ["transcribe-cpp/vulkan"]
+
+# macOS 系统集成：AppKit / Foundation 走 objc2（与 tauri/tao 用的是同一套版本）；
+# 稳定的 C 接口在 src/platform/macos/ffi.rs 里直接声明。Windows 构建不涉及。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -91,11 +94,12 @@ windows = { version = "0.58", features = [
 ] }
 # 与 tauri/wry 内部同版本，用于挂 WebView2 的 PermissionRequested 处理器（把麦克风置为持久授权）
 webview2-com = "0.38"
+# webview2-com 0.38 用的 COM 基础类型（Interface::cast、PWSTR）。上面的 windows 0.58 是另一套类型，
+# 不能混用；挂 ServerCertificateErrorDetected 时要把 ICoreWebView2 cast 成 ICoreWebView2_14。
+windows-core = "0.61"
 
-# Release 体积/性能优化。panic 保持 unwind：Tauri 与 catch_unwind 依赖它，
-# 换成 abort 会让引擎 panic 直接杀进程。
-[profile.release]
-lto = true
-codegen-units = 1
-strip = true
-panic = "unwind"
+# 上游 0.2.5 对 tray-icon 0.21.3 的右键卡死修复（[patch.crates-io] 指向 vendor/tray-icon）
+# 不带入：本仓库 workspace 锁定的 tauri 2.11.5 / tray-icon 0.24.2 已高于上游注明的
+# 修复门槛（tauri 2.11 起自带修好的 tray-icon），且成员 crate 的 patch 段也不生效。
+# 上游的 [profile.release] 同样不带入：本 crate 是 workspace 成员，发布配置由仓库根
+# Cargo.toml 的 [profile.release] 统一管理。

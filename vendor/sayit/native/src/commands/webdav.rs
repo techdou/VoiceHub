@@ -36,7 +36,7 @@ const KEY_LAST_RESULT: &str = "webdav.lastResult";
 
 /// 备份文件名前缀，与本地导出一致，便于用户对着看。
 const BACKUP_PREFIX: &str = "sayit-backup-";
-const DEFAULT_KEEP_COUNT: u64 = 5;
+const DEFAULT_KEEP_COUNT: u64 = crate::defaults::WEBDAV_KEEP_COUNT;
 const PROGRESS_EVENT: &str = "webdav-backup-progress";
 
 /// 元数据类请求（PROPFIND / MKCOL / MOVE / DELETE）的超时。
@@ -133,8 +133,8 @@ fn setting_string(storage: &Storage, key: &str) -> String {
         .to_string()
 }
 
-fn setting_bool(storage: &Storage, key: &str) -> bool {
-    storage.get(key, None).as_bool().unwrap_or(false)
+fn setting_bool(storage: &Storage, key: &str, default: bool) -> bool {
+    storage.get(key, None).as_bool().unwrap_or(default)
 }
 
 /// 备份档位一律从设置读，不接受调用方传参。
@@ -146,8 +146,8 @@ fn setting_bool(storage: &Storage, key: &str) -> bool {
 /// 几个 GB 音频。
 fn scope_from_settings(storage: &Storage) -> BackupScope {
     BackupScope {
-        include_history: setting_bool(storage, KEY_INCLUDE_HISTORY),
-        include_audio: setting_bool(storage, KEY_INCLUDE_AUDIO),
+        include_history: setting_bool(storage, KEY_INCLUDE_HISTORY, crate::defaults::WEBDAV_INCLUDE_HISTORY),
+        include_audio: setting_bool(storage, KEY_INCLUDE_AUDIO, crate::defaults::WEBDAV_INCLUDE_AUDIO),
     }
 }
 
@@ -469,6 +469,9 @@ pub async fn webdav_backup_now(
     app: AppHandle,
     storage: State<'_, Storage>,
 ) -> Result<WebDavBackupResult, String> {
+    // VoiceHub：内存库上备份是「用一份空壳数据顶掉真实备份」——上传成功后会按保留份数
+    // 清理旧包，包含真实配置与历史的备份就这样被挤掉。必须在打包、上传、删除之前拒绝。
+    storage.require_persistent()?;
     let scope = scope_from_settings(storage.inner());
     let file_name = format!(
         "{}{}.zip",
@@ -745,6 +748,9 @@ async fn prune_old_backups(
 /// 完成后由前端调用 `restart_app`，与本地导入的行为一致。
 #[tauri::command]
 pub async fn webdav_restore(name: String, storage: State<'_, Storage>) -> Result<(), String> {
+    // VoiceHub：内存库上恢复终会被 apply_full_backup 拒绝，但那要等目录查询和下载
+    // （含音频时几个 GB）做完。在发任何网络请求之前就拒绝。
+    storage.require_persistent()?;
     // 只接受我们自己的备份名，且不能带路径分隔符 —— 否则一个 `../` 就能让
     // 下载地址跑到目录之外去。
     if !name.starts_with(BACKUP_PREFIX)
@@ -831,6 +837,24 @@ async fn download_to_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VoiceHub：两个联网入口都要在第一条语句拒绝内存库。它们都需要 AppHandle 或网络，
+    /// 单测里没法直接调用，所以和 `backup.rs` 里 `import_config` 的检查一样做源码级断言。
+    #[test]
+    fn webdav_entry_points_refuse_an_in_memory_storage_first() {
+        let source = include_str!("webdav.rs");
+        for header in ["pub async fn webdav_backup_now(", "pub async fn webdav_restore("] {
+            let at = source.find(header).unwrap_or_else(|| panic!("{header} not found"));
+            let body = &source[at..];
+            let body = &body[body.find('{').expect("function body")..];
+            let first = body[1..]
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with("//"))
+                .expect("no statements");
+            assert_eq!(first, "storage.require_persistent()?;", "{header}");
+        }
+    }
 
     #[test]
     fn rejects_plain_http_and_other_schemes() {
@@ -947,8 +971,8 @@ mod tests {
 
     /// 设置没配过时，scope 必须是「只有配置」。
     ///
-    /// 这条要用真的 Storage 跑：默认值在 defaults.ts 和这里各有一份，靠
-    /// `setting_bool` 的 `unwrap_or(false)` 兜底。一旦有人把兜底改成 true，
+    /// 这条要用真的 Storage 跑：读不到设置时靠 `crate::defaults` 的兜底（与 defaults.ts 有对账测试）。
+    /// 一旦有人把兜底改成 true，
     /// 后果是每台机器悄悄开始上传整个音频库，而界面上的勾还是没勾的。
     #[test]
     fn scope_defaults_to_config_only_when_unset() {

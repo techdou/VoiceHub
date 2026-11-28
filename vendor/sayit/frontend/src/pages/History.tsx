@@ -1,7 +1,6 @@
 import * as bridge from '@/services/bridge'
 import { cn } from '@/lib/utils'
 import { buildAsrExtra, resolveAsrDisplayModel, isQwenOmniProvider } from '@/lib/asrModels'
-import { uint8ArrayToBase64 } from '@/lib/encoding'
 import { getWorkMode } from '@/services/transcription'
 import { polishWithClientAi } from '@/services/transcription/clientAiPolish'
 import {
@@ -19,6 +18,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { Download, Search, Check, FolderOpen } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
+import { useSlidingIndicator } from '@/components/ui/useSlidingIndicator'
 import HistoryRecordList from '@/components/history/HistoryRecordList'
 import { exportHistory } from '@/services/exports'
 import {
@@ -31,13 +31,13 @@ import {
   getSetting,
   type HistoryRecord,
 } from '@/services/store'
-import { loadAudioAsDataUrl } from '@/services/audioFileService'
 import { useT } from '@/i18n/useT'
 import { applyTextTransforms, restoreHotwordSpacing } from '@/services/textPostProcess'
 import { buildHotwordInjectionPart } from '@/services/personalization/promptRouter'
 import {
   BUILTIN_SET_WORDS_KEY,
   BUILTIN_SET_ACTIVE_KEY,
+  BUILTIN_SET_EXTRA_WORDS_KEY,
   CUSTOM_THEMES_KEY,
   CUSTOM_THEME_ACTIVE_KEY,
   composeHotwords,
@@ -254,7 +254,6 @@ async function reprocessViaCloudApi(
   systemPrompt: string | undefined,
 ): Promise<ReprocessResult> {
   const durationSec = (chunk.byteLength / 2) / 16000
-  const audioB64 = uint8ArrayToBase64(new Uint8Array(chunk))
 
   const asrProvider = await getSetting('cloudAsr.provider', 'doubao') as string
   const isQwenOmni = isQwenOmniProvider(asrProvider)
@@ -284,9 +283,10 @@ async function reprocessViaCloudApi(
   }
 
   const asrStart = performance.now()
-  const asrResult = await invoke<{ text: string; elapsed_ms: number }>('cloud_transcribe', {
-    request: { audio_b64: audioB64, sample_rate: 16000, asr_config: asrConfig, hotwords },
-  })
+  const asrResult = await bridge.cloudTranscribeRaw<{ text: string; elapsed_ms: number }>(
+    new Uint8Array(chunk),
+    { sample_rate: 16000, asr_config: asrConfig, hotwords },
+  )
   // 还原被 ASR 拆开加空格的无空格热词（如豆包把 "SayIt" 识别成 "Say It"）
   const asrText = restoreHotwordSpacing(asrResult.text, hotwords)
   const asrMs = asrResult.elapsed_ms || Math.round(performance.now() - asrStart)
@@ -334,7 +334,6 @@ async function reprocessViaLocal(
   systemPrompt: string | undefined,
 ): Promise<ReprocessResult> {
   const durationSec = (chunk.byteLength / 2) / 16000
-  const audioB64 = uint8ArrayToBase64(new Uint8Array(chunk))
 
   const modelId = await getSetting('localAsr.modelId', 'sensevoice-small-gguf') as string
   const language = await getSetting('localAsr.language', 'auto') as string
@@ -344,8 +343,8 @@ async function reprocessViaLocal(
   // hotwords 在 GGUF 引擎上不支持（transcribe.cpp 只有 whisper 族接 initial prompt），
   // 参数留着是为了不改调用方签名，后端会忽略。
   void hotwords
-  const asrResult = await invoke<{ text: string; elapsed_ms: number }>('local_transcribe', {
-    audioB64, modelId, language, accelerator, gpuDevice,
+  const asrResult = await bridge.localTranscribeRaw(new Uint8Array(chunk), {
+    modelId, language, accelerator, gpuDevice,
   })
   const asrText = asrResult.text
   const asrMs = asrResult.elapsed_ms
@@ -427,6 +426,8 @@ export default function History() {
   const [keyword, setKeyword] = useState('')
   const [debouncedKeyword, setDebouncedKeyword] = useState('')
   const [favoriteOnly, setFavoriteOnly] = useState(false)
+  const filterGroupRef = useRef<HTMLDivElement>(null)
+  const filterIndicatorRef = useSlidingIndicator(filterGroupRef, favoriteOnly, { activeSelector: '[aria-pressed="true"]' })
   const [visibleCount, setVisibleCount] = useState(HISTORY_PAGE_SIZE)
   const [totalCount, setTotalCount] = useState(0)
   const [exportResult, setExportResult] = useState<{ filePath: string | null; canceled: boolean } | null>(null)
@@ -510,15 +511,11 @@ export default function History() {
   const handleReprocess = async (record: HistoryRecord) => {
     if (!record.audioFilePath) return
 
-    const base64 = await bridge.readAudioFile(record.audioFilePath)
-    if (!base64) return
+    const bytes = await bridge.readAudioFileBytes(record.audioFilePath)
+    // 录音已被保留期清掉或被手动删了。原来这里静默 return，按钮转一下就没下文。
+    if (!bytes) throw new Error(t('record.audioMissing'))
 
-    // Decode base64 WAV → PCM
-    const binaryStr = atob(base64)
-    const bytes = new Uint8Array(binaryStr.length)
-    for (let i = 0; i < binaryStr.length; i++) {
-      bytes[i] = binaryStr.charCodeAt(i)
-    }
+    // WAV → PCM（去掉 44 字节文件头）
     const pcmData = bytes.slice(44)
     const chunk = pcmData.buffer.slice(pcmData.byteOffset, pcmData.byteOffset + pcmData.byteLength)
 
@@ -546,13 +543,14 @@ export default function History() {
     // 加载热词
     let hotwords: string[] = []
     try {
-      const [rawSetWords, rawSetActive, rawCustomThemes, rawCustomThemeActive] = await Promise.all([
+      const [rawSetWords, rawSetActive, rawCustomThemes, rawCustomThemeActive, rawSetExtraWords] = await Promise.all([
         getSetting(BUILTIN_SET_WORDS_KEY, {}),
         getSetting(BUILTIN_SET_ACTIVE_KEY, {}),
         getSetting(CUSTOM_THEMES_KEY, []),
         getSetting(CUSTOM_THEME_ACTIVE_KEY, {}),
+        getSetting(BUILTIN_SET_EXTRA_WORDS_KEY, {}),
       ])
-      const setWords = normalizeBuiltinSetWords(rawSetWords as Record<string, unknown>)
+      const setWords = normalizeBuiltinSetWords(rawSetWords, rawSetExtraWords)
       const setActive = normalizeBuiltinSetActive(rawSetActive as Record<string, unknown>)
       const themes = normalizeCustomThemes(rawCustomThemes)
       const themeActive = normalizeCustomThemeActive(rawCustomThemeActive as Record<string, unknown>, themes)
@@ -615,21 +613,25 @@ export default function History() {
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-4">
           <h1 className="text-2xl font-bold">{t('history.title')}</h1>
-          <div className="flex gap-1 rounded-lg border border-border p-0.5">
+          {/* 选中底色是滑块（useSlidingIndicator），按钮自己不画；aria-pressed 同时给读屏和滑块定位用。 */}
+          <div ref={filterGroupRef} className="relative flex gap-1 rounded-lg border border-border p-0.5">
+            <span ref={filterIndicatorRef} aria-hidden className="sliding-indicator rounded-md bg-accent" />
             <button
               type="button"
+              aria-pressed={!favoriteOnly}
               onClick={() => setFavoriteOnly(false)}
               className={cn(
-                'rounded-md px-3 py-1 text-xs transition-colors',
-                !favoriteOnly ? 'bg-accent font-medium text-foreground' : 'text-muted-foreground hover:text-foreground',
+                'relative rounded-md px-3 py-1 text-xs transition-colors',
+                !favoriteOnly ? 'font-medium text-foreground' : 'text-muted-foreground hover:text-foreground',
               )}
             >{t('history.filterAll')}</button>
             <button
               type="button"
+              aria-pressed={favoriteOnly}
               onClick={() => setFavoriteOnly(true)}
               className={cn(
-                'rounded-md px-3 py-1 text-xs transition-colors',
-                favoriteOnly ? 'bg-accent font-medium text-foreground' : 'text-muted-foreground hover:text-foreground',
+                'relative rounded-md px-3 py-1 text-xs transition-colors',
+                favoriteOnly ? 'font-medium text-foreground' : 'text-muted-foreground hover:text-foreground',
               )}
             >{t('history.filterFavorites')}</button>
           </div>

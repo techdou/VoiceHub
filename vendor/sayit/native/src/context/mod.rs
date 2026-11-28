@@ -2,11 +2,18 @@
 //! and focused element to determine text injection strategy.
 //! Also runs a WinEvent hook to push context updates when the foreground window changes.
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
 use std::thread;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::AppHandle;
+#[cfg(windows)]
+use tauri::Manager;
 
 #[cfg(windows)]
 use windows::Win32::Foundation::HWND;
@@ -34,6 +41,40 @@ pub struct TextContext {
     /// A large selection is deliberately not sent to AI, because replacing a partial selection
     /// would risk data loss.
     pub selection_truncated: bool,
+}
+
+/// 读正文这一步的诊断：读到没有、没读到卡在哪一步、花了多久。
+/// 只有原因码和计数，**绝不含正文**——它会原样进 sayit.log。
+///
+/// `result` 取值（稳定，日志按它 grep，别改字面量）：
+/// - `captured`：读到了（是否真被采用还要过前端的 usableTextContext）
+/// - `no_foreground`：没有前台窗口 / 前台应用
+/// - `no_permission`：macOS 没给辅助功能授权
+/// - `uia_unavailable`：UI Automation / AX 本身起不来
+/// - `no_focused_element`：拿不到焦点元素（焦点在桌面、任务栏，或应用没暴露）
+/// - `password`：密码框，按设计不读
+/// - `element_disabled`：焦点元素报告为禁用（或读不到启用状态）
+/// - `no_text_pattern`：焦点元素和往外 4 层都没有可读文字的接口（终端、自绘 UI 常见）
+/// - `no_caret`：有接口，但拿不到光标或选区位置
+/// - `empty`：读到了，但光标前后和选区都是空的（空文档）
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextContextDiag {
+    pub result: String,
+    /// 在焦点元素往外第几层读到的（0 = 焦点元素本身；Chromium、Office 常在外层的 Document 上）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u8>,
+    /// 读正文花的毫秒数。UIA 在部分应用里很慢，开录变慢时看这个数就知道是不是它。
+    pub elapsed_ms: u64,
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn text_diag(result: &str, depth: Option<u8>, started: std::time::Instant) -> TextContextDiag {
+    TextContextDiag {
+        result: result.to_string(),
+        depth,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -75,10 +116,16 @@ pub struct AppContext {
     pub is_read_only: Option<bool>,
     #[serde(rename = "isPassword")]
     pub is_password: bool,
+    /// macOS 的 Bundle ID（如 `com.tencent.xinWeChat`）。Windows 上为空，不进载荷。
+    #[serde(rename = "bundleId", skip_serializing_if = "String::is_empty")]
+    pub bundle_id: String,
     /// Present only when the user explicitly enabled context-aware writing. Ordinary foreground
     /// tracking and diagnostics never read or retain editor text.
     #[serde(rename = "textContext", skip_serializing_if = "Option::is_none")]
     pub text_context: Option<TextContext>,
+    /// 只在这次请求了正文时有值，读到或没读到都有。见 TextContextDiag。
+    #[serde(rename = "textContextDiag", skip_serializing_if = "Option::is_none")]
+    pub text_context_diag: Option<TextContextDiag>,
 }
 
 /// 前台窗口所在显示器的物理工作区，已排除任务栏。
@@ -92,42 +139,36 @@ pub struct MonitorBounds {
 }
 
 pub struct ContextDetector {
-    cached_context: Mutex<Option<AppContext>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     winevent_running: AtomicBool,
 }
 
 impl ContextDetector {
     pub fn new() -> Self {
         Self {
-            cached_context: Mutex::new(None),
             winevent_running: AtomicBool::new(false),
         }
     }
 
     /// Capture the current foreground window context
     pub fn capture(&self, reason: &str) -> AppContext {
-        let ctx = capture_context_with_text(reason, false);
-        *self.cached_context.lock().unwrap() = Some(ctx.clone());
-        ctx
+        capture_context_with_text(reason, false)
     }
 
     /// Capture the recording target, optionally including a bounded slice of editor text.
     /// This separate entry point is intentional: WinEvent hooks must never start reading text
     /// merely because the feature exists.
     pub fn capture_recording(&self, reason: &str, include_text_context: bool) -> AppContext {
-        let ctx = capture_context_with_text(reason, include_text_context);
-        *self.cached_context.lock().unwrap() = Some(ctx.clone());
-        ctx
+        capture_context_with_text(reason, include_text_context)
     }
 
-    /// Get the last cached context without re-capturing
-    #[allow(dead_code)]
-    pub fn get_cached(&self) -> Option<AppContext> {
-        self.cached_context.lock().unwrap().clone()
-    }
-
-    /// Start the WinEvent hook that monitors foreground window changes
-    /// and pushes active-app-context events to the frontend
+    /// 监听前台窗口切换：切换后若悬浮窗正显示，把它重新顶回最上层
+    /// （用户切到 PotPlayer 这类置顶程序时，悬浮窗会被压下去）。
+    ///
+    /// 只做这一件事。原来这里还挂了 EVENT_OBJECT_FOCUS，并且每次切换都完整采集一遍
+    /// 前台上下文（进程路径 + UI Automation）再广播给全部 webview —— 可前端没有任何
+    /// 地方订阅那个事件，录音和插字时都会重新采集。代价却不小：方向键在列表里移动都会触发，
+    /// 而 UIA 查询会让 Chrome / VS Code / 微信这类程序打开自己的无障碍树，跟着多耗 CPU 和内存。
     #[cfg(windows)]
     pub fn start_winevent_hook(&self, app: &AppHandle) {
         if self.winevent_running.swap(true, Ordering::SeqCst) {
@@ -135,8 +176,6 @@ impl ContextDetector {
         }
 
         let app_handle = app.clone();
-        let cached = Arc::new(Mutex::new(None::<AppContext>));
-        let cached_for_cb = cached.clone();
 
         thread::spawn(move || {
             use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
@@ -144,19 +183,13 @@ impl ContextDetector {
                 DispatchMessageW, GetMessageW, TranslateMessage, MSG,
             };
 
-            // WinEvent constants
             const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
-            const EVENT_OBJECT_FOCUS: u32 = 0x8005;
             const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 
-            // Store app handle in thread-local for the callback
             thread_local! {
                 static APP: std::cell::RefCell<Option<AppHandle>> = std::cell::RefCell::new(None);
-                static CACHED: std::cell::RefCell<Option<Arc<Mutex<Option<AppContext>>>>> = std::cell::RefCell::new(None);
             }
-
             APP.with(|a| *a.borrow_mut() = Some(app_handle));
-            CACHED.with(|c| *c.borrow_mut() = Some(cached_for_cb));
 
             unsafe extern "system" fn winevent_proc(
                 _hook: HWINEVENTHOOK,
@@ -167,25 +200,16 @@ impl ContextDetector {
                 _event_thread: u32,
                 _event_time: u32,
             ) {
-                // Debounce: small delay to let focus settle
-                std::thread::sleep(std::time::Duration::from_millis(50));
-
-                let ctx = capture_context("winevent");
-
                 APP.with(|a| {
-                    if let Some(app) = a.borrow().as_ref() {
-                        let _ = app.emit("active-app-context", &ctx);
-                        // 前台窗口切换后，若悬浮窗正显示，立即把它重新顶回最上层——
-                        // 覆盖「用户切到/打开 PotPlayer 等置顶程序把悬浮窗压下去」的场景。
-                        app.state::<crate::window::WindowState>()
-                            .reassert_overlay_topmost_if_visible(app);
+                    let Some(app) = a.borrow().as_ref().cloned() else { return };
+                    let state = app.state::<crate::window::WindowState>();
+                    if !state.overlay_visible() {
+                        return;
                     }
-                });
-
-                CACHED.with(|c| {
-                    if let Some(cache) = c.borrow().as_ref() {
-                        *cache.lock().unwrap() = Some(ctx);
-                    }
+                    // 等新前台窗口自己完成置顶再顶回来，否则会被它随后的 SetWindowPos 压回去。
+                    // 这 50ms 是原来就有的节奏，只在悬浮窗显示时才等。
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    state.reassert_overlay_topmost_if_visible(&app);
                 });
             }
 
@@ -193,16 +217,6 @@ impl ContextDetector {
                 let _fg_hook = SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND,
                     EVENT_SYSTEM_FOREGROUND,
-                    None,
-                    Some(winevent_proc),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT,
-                );
-
-                let _focus_hook = SetWinEventHook(
-                    EVENT_OBJECT_FOCUS,
-                    EVENT_OBJECT_FOCUS,
                     None,
                     Some(winevent_proc),
                     0,
@@ -241,6 +255,9 @@ fn capture_context_with_text(reason: &str, include_text_context: bool) -> AppCon
     unsafe {
         let foreground = GetForegroundWindow();
         if foreground.0 == std::ptr::null_mut() {
+            if include_text_context {
+                ctx.text_context_diag = Some(text_diag("no_foreground", None, std::time::Instant::now()));
+            }
             return ctx;
         }
         ctx.hwnd = format!("{}", foreground.0 as isize);
@@ -331,13 +348,27 @@ unsafe fn populate_uia_fields(ctx: &mut AppContext, include_text_context: bool) 
     let co_init_result = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     let need_co_uninit = co_init_result.is_ok();
 
+    let started = std::time::Instant::now();
     let result = (|| -> Result<(), String> {
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-            .map_err(|e| format!("CoCreateInstance CUIAutomation: {}", e))?;
+        let uia: IUIAutomation = match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+            Ok(uia) => uia,
+            Err(e) => {
+                if include_text_context {
+                    ctx.text_context_diag = Some(text_diag("uia_unavailable", None, started));
+                }
+                return Err(format!("CoCreateInstance CUIAutomation: {}", e));
+            }
+        };
 
-        let focused = uia
-            .GetFocusedElement()
-            .map_err(|e| format!("GetFocusedElement: {}", e))?;
+        let focused = match uia.GetFocusedElement() {
+            Ok(focused) => focused,
+            Err(e) => {
+                if include_text_context {
+                    ctx.text_context_diag = Some(text_diag("no_focused_element", None, started));
+                }
+                return Err(format!("GetFocusedElement: {}", e));
+            }
+        };
 
         // ControlType (int → string name)
         let ct_val = focused.GetCurrentPropertyValue(UIA_ControlTypePropertyId);
@@ -412,8 +443,18 @@ unsafe fn populate_uia_fields(ctx: &mut AppContext, include_text_context: bool) 
             }
         }
 
-        if include_text_context && !ctx.is_password && ctx.is_enabled {
-            ctx.text_context = capture_uia_text_context(&uia, &focused);
+        if include_text_context {
+            if ctx.is_password {
+                ctx.text_context_diag = Some(text_diag("password", None, started));
+            } else if !ctx.is_enabled {
+                ctx.text_context_diag = Some(text_diag("element_disabled", None, started));
+            } else {
+                // 计时只算读正文这一段，前面那些属性查询无论开不开上下文感知都要做
+                let text_started = std::time::Instant::now();
+                let (text, result, depth) = capture_uia_text_context(&uia, &focused);
+                ctx.text_context = text;
+                ctx.text_context_diag = Some(text_diag(result, depth, text_started));
+            }
         }
 
         Ok(())
@@ -439,11 +480,13 @@ const SELECTED_TEXT_LIMIT: i32 = 6000;
 /// the focused element and a few ancestors because Chromium/Office often put it on the enclosing
 /// Document element. ValuePattern is a conservative fallback for simple inputs and is treated as
 /// text-before-caret only (most such controls expose no selection/caret API through UIA).
+///
+/// 返回 (正文, TextContextDiag 的 result 码, 在第几层读到)。
 #[cfg(windows)]
 unsafe fn capture_uia_text_context(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     focused: &windows::Win32::UI::Accessibility::IUIAutomationElement,
-) -> Option<TextContext> {
+) -> (Option<TextContext>, &'static str, Option<u8>) {
     use windows::core::Interface;
     use windows::Win32::UI::Accessibility::{
         IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextPattern2,
@@ -452,14 +495,24 @@ unsafe fn capture_uia_text_context(
 
     let mut element: IUIAutomationElement = focused.clone();
     let walker = uia.RawViewWalker().ok();
-    let value_fallback = focused
+    let value_pattern = focused
         .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-        .ok()
+        .ok();
+    let value_pattern_present = value_pattern.is_some();
+    let value_fallback = value_pattern
         .and_then(|pattern| pattern.CurrentValue().ok())
         .map(|value| sanitize_uia_text(&value.to_string()))
         .filter(|value| !value.is_empty());
 
-    for _depth in 0..=4 {
+    // 各层都没读到时报哪个原因：只要有一层是「空」，文档就是空的，比「没光标」更接近真相
+    let mut pattern_failure: Option<&'static str> = None;
+    let mut note = |reason: &'static str| {
+        if pattern_failure != Some("empty") {
+            pattern_failure = Some(reason);
+        }
+    };
+
+    for depth in 0..=4u8 {
         if let Ok(pattern2) =
             element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
         {
@@ -468,17 +521,21 @@ unsafe fn capture_uia_text_context(
                 .GetCaretRange(&mut active)
                 .ok()
                 .filter(|_| active.as_bool());
-            let base: IUIAutomationTextPattern = pattern2.cast().ok()?;
-            if let Some(context) = text_context_from_pattern(&base, caret, "text_pattern2") {
-                return Some(context);
+            // 以前这里转换失败会直接 `?` 返回整个函数，外层和 ValuePattern 兜底都不再尝试
+            if let Ok(base) = pattern2.cast::<IUIAutomationTextPattern>() {
+                match text_context_from_pattern(&base, caret, "text_pattern2") {
+                    Ok(context) => return (Some(context), "captured", Some(depth)),
+                    Err(reason) => note(reason),
+                }
             }
         }
 
         if let Ok(pattern) =
             element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
         {
-            if let Some(context) = text_context_from_pattern(&pattern, None, "text_pattern") {
-                return Some(context);
+            match text_context_from_pattern(&pattern, None, "text_pattern") {
+                Ok(context) => return (Some(context), "captured", Some(depth)),
+                Err(reason) => note(reason),
             }
         }
 
@@ -489,11 +546,16 @@ unsafe fn capture_uia_text_context(
         element = parent;
     }
 
-    value_fallback.map(|value| TextContext {
-        source: "value_pattern_tail".to_string(),
-        text_before: tail_chars(&value, TEXT_BEFORE_LIMIT as usize),
-        ..Default::default()
-    })
+    if let Some(value) = value_fallback {
+        let context = TextContext {
+            source: "value_pattern_tail".to_string(),
+            text_before: tail_chars(&value, TEXT_BEFORE_LIMIT as usize),
+            ..Default::default()
+        };
+        return (Some(context), "captured", Some(0));
+    }
+    let reason = pattern_failure.unwrap_or(if value_pattern_present { "empty" } else { "no_text_pattern" });
+    (None, reason, None)
 }
 
 #[cfg(windows)]
@@ -501,7 +563,7 @@ unsafe fn text_context_from_pattern(
     pattern: &windows::Win32::UI::Accessibility::IUIAutomationTextPattern,
     caret: Option<windows::Win32::UI::Accessibility::IUIAutomationTextRange>,
     source: &str,
-) -> Option<TextContext> {
+) -> Result<TextContext, &'static str> {
     use windows::Win32::UI::Accessibility::IUIAutomationTextRange;
 
     let selection_range = pattern.GetSelection().ok().and_then(|ranges| {
@@ -526,9 +588,9 @@ unsafe fn text_context_from_pattern(
     }
 
     let anchor: IUIAutomationTextRange = if !selected_text.is_empty() {
-        selection_range.clone()?
+        selection_range.clone().ok_or("no_caret")?
     } else {
-        caret.or(selection_range)?
+        caret.or(selection_range).ok_or("no_caret")?
     };
 
     let text_before = text_before_range(&anchor).unwrap_or_default();
@@ -538,10 +600,10 @@ unsafe fn text_context_from_pattern(
         && text_after.is_empty()
         && !selection_truncated
     {
-        return None;
+        return Err("empty");
     }
 
-    Some(TextContext {
+    Ok(TextContext {
         source: source.to_string(),
         text_before,
         selected_text,
@@ -675,8 +737,30 @@ fn uia_control_type_name(id: i32) -> String {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub fn capture_context(reason: &str) -> AppContext {
+    macos::capture_context_with_text(reason, false)
+}
+
+#[cfg(target_os = "macos")]
+fn capture_context_with_text(reason: &str, include_text_context: bool) -> AppContext {
+    macos::capture_context_with_text(reason, include_text_context)
+}
+
+/// macOS 返回的是前台窗口矩形（逻辑点），不是显示器工作区，见 context/macos.rs。
+#[cfg(target_os = "macos")]
+pub fn capture_foreground_monitor() -> Option<MonitorBounds> {
+    macos::capture_foreground_monitor()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn capture_context(reason: &str) -> AppContext {
+    capture_context_with_text(reason, false)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn capture_context_with_text(reason: &str, _include_text_context: bool) -> AppContext {
     AppContext {
         reason: reason.to_string(),
         timestamp: chrono::Utc::now().timestamp_millis(),
@@ -684,7 +768,7 @@ pub fn capture_context(reason: &str) -> AppContext {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn capture_foreground_monitor() -> Option<MonitorBounds> {
     None
 }
@@ -761,5 +845,31 @@ unsafe fn get_process_image_name(handle: windows::Win32::Foundation::HANDLE) -> 
         String::from_utf16_lossy(&buf[..size as usize])
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_context_diag_serializes_codes_only() {
+        // 这份诊断会原样进 sayit.log：键名固定、没读到时不带 depth，且结构上没有放正文的字段
+        let diag = text_diag("no_text_pattern", None, std::time::Instant::now());
+        let json = serde_json::to_value(&diag).unwrap();
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.get("result").and_then(|v| v.as_str()), Some("no_text_pattern"));
+        assert!(obj.contains_key("elapsedMs"));
+        assert!(!obj.contains_key("depth"));
+        assert_eq!(obj.len(), 2);
+
+        let captured = serde_json::to_value(text_diag("captured", Some(2), std::time::Instant::now())).unwrap();
+        assert_eq!(captured.get("depth").and_then(|v| v.as_u64()), Some(2));
+    }
+
+    #[test]
+    fn app_context_omits_diag_unless_text_was_requested() {
+        let json = serde_json::to_value(AppContext::default()).unwrap();
+        assert!(json.get("textContextDiag").is_none());
     }
 }

@@ -3,6 +3,13 @@
 //! Uses Win32 SetWindowsHookExW(WH_KEYBOARD_LL) to capture key events globally.
 //! Runs the message loop on a dedicated thread.
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{tap_active, SAYIT_EVENT_MARKER};
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{set_tap_combos, tap_combo_for_accelerator, TapCombo, TapComboAction};
+
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,6 +49,11 @@ static SHORTCUT_CAPTURE: AtomicBool = AtomicBool::new(false);
 /// 捕获到侧键 down 后，记住其 vk，好把配对的 up 也一并吞掉（否则可能残留导航）。
 static CONSUME_XUP_VK: AtomicU32 = AtomicU32::new(0);
 
+/// 是否正处于快捷键录制模式。VoiceHub：主窗页面被销毁前据此决定要不要替它退出录制（见 lib.rs）。
+pub fn shortcut_capture_active() -> bool {
+    SHORTCUT_CAPTURE.load(Ordering::SeqCst)
+}
+
 /// 打开/关闭录制捕获模式（供设置页录制快捷键时调用）。
 pub fn set_shortcut_capture(on: bool) {
     SHORTCUT_CAPTURE.store(on, Ordering::SeqCst);
@@ -50,7 +62,67 @@ pub fn set_shortcut_capture(on: bool) {
     // 若在结束时就清掉，这个“抬起”就会漏给 webview（后退键会导致页面返回）。
     if on {
         CONSUME_XUP_VK.store(0, Ordering::SeqCst);
+        // 录制时可能按侧键，鼠标钩子必须在场才能把它吞掉（见 needs_mouse_hook）。
+        // 钩子只能装在钩子线程上，所以发消息让那边装。
+        #[cfg(windows)]
+        {
+            let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_SAYIT_NEED_MOUSE_HOOK, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
     }
+}
+
+/// 键盘钩子线程的 id，用来从别的线程让它装上鼠标钩子。0 = 钩子线程没在跑。
+#[cfg_attr(not(windows), allow(dead_code))]
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+/// 发给钩子线程的私有消息（WM_APP + 0x51）：「现在需要鼠标钩子」。
+#[cfg(windows)]
+const WM_SAYIT_NEED_MOUSE_HOOK: u32 = 0x8000 + 0x51;
+/// 发给钩子线程的私有消息（WM_APP + 0x52）：「钩子可能被系统摘了，重装一遍」。
+#[cfg(windows)]
+const WM_SAYIT_REFRESH_HOOKS: u32 = 0x8000 + 0x52;
+/// 已经因为怀疑被摘而重装过几次（写进 [ptt-watchdog] 日志）。
+static HOOK_REFRESH_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// 低级钩子回调超过 LowLevelHooksTimeout（系统卡顿、休眠唤醒时常见）会被 Windows **静默摘除**，
+/// 不发任何通知；之后热键全部失灵，直到重启 SayIt。
+///
+/// 判据：系统记录的「最后一次输入」比钩子最后一次被调用晚了 5 秒以上，说明有输入没经过我们。
+/// 会误报：没绑鼠标键时不装鼠标钩子，只动鼠标也算输入。误报的代价只是重装一次钩子
+/// （几微秒，在钩子线程里先装新的再卸旧的，中间不会处理任何按键，所以不会漏也不会重复），
+/// 所以宁可多装，每分钟最多一次。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hook_looks_removed(callback_age_ms: i64, input_age_ms: i64) -> bool {
+    callback_age_ms >= 0 && input_age_ms >= 0 && callback_age_ms - input_age_ms > 5_000
+}
+
+/// 系统最后一次输入（键盘或鼠标）距今多少毫秒。
+#[cfg(windows)]
+fn last_input_age_ms() -> Option<i64> {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        if !GetLastInputInfo(&mut info).as_bool() {
+            return None;
+        }
+        Some(GetTickCount().wrapping_sub(info.dwTime) as i64)
+    }
+}
+
+/// 鼠标钩子只在用得上时才装：某个热键绑在鼠标键上（侧键 / 中键），或者正在录制快捷键。
+///
+/// 原来它随键盘钩子一直挂着。回调虽然对鼠标移动最先放行，但每次移动仍要经过一次
+/// 跨进程回调，高回报率的游戏鼠标每秒上千次。绝大多数用户根本没绑鼠标键。
+/// 录制时装上的钩子留到下次重配（保存绑定后就会重配）才按绑定重新决定，
+/// 这样捕获到侧键后配对的那个抬起照样能被吞掉（pitfalls #6）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn needs_mouse_hook(ptt: &[u32], hf: &[u32], ai_toggle: &[u32], capturing: bool) -> bool {
+    capturing || ptt.iter().chain(hf).chain(ai_toggle).any(|vk| is_mouse_vk(*vk))
 }
 
 // ── 全局 Esc 动作 ──
@@ -187,7 +259,13 @@ fn current_foreground_hwnd() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
-#[cfg(not(windows))]
+/// macOS：用前台应用的 pid 代替窗口句柄（卡片快捷键只需判断「用户切没切走」）。
+#[cfg(target_os = "macos")]
+fn current_foreground_hwnd() -> isize {
+    crate::platform::macos::ax::focused_application_pid().unwrap_or(0) as isize
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn current_foreground_hwnd() -> isize {
     0
 }
@@ -209,7 +287,7 @@ fn active_card_hotkeys() -> (u32, u64) {
 }
 
 /// 前台窗口是否仍是卡片弹出时那个。记录值为 0（取不到）时一律放过校验。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn card_hotkey_foreground_matches() -> bool {
     let expected = CARD_HOTKEY_FOREGROUND.load(Ordering::SeqCst);
     if expected == 0 {
@@ -323,6 +401,26 @@ const SINGLE_KEY_TABLE: &[(&str, u32)] = &[
     ("F21", 0x84), ("F22", 0x85), ("F23", 0x86), ("F24", 0x87),
 ];
 
+/// 只在 macOS 上能单独当热键的键，Windows 上不放进上面的公共表（Windows 行为保持不变）：
+/// - 单独的 ⌘（Windows 上是 Win 键，单按会弹开始菜单，所以 Windows 不允许）；
+///   mac 上右 ⌘ 单按没有系统动作，是免提的默认键。
+/// - Fn / 🌐：Windows 没有对应的虚拟键；mac 的 event tap 把它翻译成保留值 0xFF
+///   （见 platform::macos::keycodes::VK_FN）。
+/// ⚠️ 与前端 lib/shortcutKeys.ts 里 IS_MAC 时追加的单键保持一致。
+#[cfg(target_os = "macos")]
+const PLATFORM_EXTRA_SINGLE_KEYS: &[(&str, u32)] = &[("MetaLeft", 0x5B), ("MetaRight", 0x5C), ("Fn", 0xFF)];
+#[cfg(not(target_os = "macos"))]
+const PLATFORM_EXTRA_SINGLE_KEYS: &[(&str, u32)] = &[];
+
+/// 单键热键表查找（公共表 + 本平台额外的单键）。
+fn single_key_vk(code: &str) -> Option<u32> {
+    SINGLE_KEY_TABLE
+        .iter()
+        .chain(PLATFORM_EXTRA_SINGLE_KEYS)
+        .find(|(setting, _)| *setting == code)
+        .map(|(_, vk)| *vk)
+}
+
 fn ptt_modifier_family(code: &str) -> Option<&'static str> {
     if code.starts_with("Alt") {
         Some("Alt")
@@ -338,8 +436,8 @@ fn ptt_modifier_family(code: &str) -> Option<&'static str> {
 }
 
 fn vk_for_ptt_code(code: &str) -> Option<u32> {
-    if let Some((_, vk)) = SINGLE_KEY_TABLE.iter().find(|(setting, _)| *setting == code) {
-        return Some(*vk);
+    if let Some(vk) = single_key_vk(code) {
+        return Some(vk);
     }
 
     if let Some(letter) = code.strip_prefix("Key") {
@@ -406,10 +504,13 @@ impl PttKeyConfig {
 /// 机器开箱就绑在那个键上（前端也一样，见 services/defaults.ts）。
 /// 右 Ctrl 位置相近、没有辅助功能陷阱，也不和免提的默认键（右 Alt）撞。
 ///
-/// ⚠️ 改这里要同步：src/services/defaults.ts、storage/mod.rs 的种子默认值、
-/// main.rs 读设置时的兜底。
-const DEFAULT_PTT_SETTING: &str = "ControlRight";
+/// 值在 crate::defaults，那里有与前端 defaults.ts 的对账测试。
+const DEFAULT_PTT_SETTING: &str = crate::defaults::SHORTCUT_PTT;
+/// 与 DEFAULT_PTT_SETTING 对应的键：Windows 右 Ctrl，macOS 右 ⌥（MacBook 没有右 Ctrl）。
+#[cfg(not(target_os = "macos"))]
 const DEFAULT_PTT_VK: u32 = 0xA3;
+#[cfg(target_os = "macos")]
+const DEFAULT_PTT_VK: u32 = 0xA5;
 
 /// 解析向后兼容的 PTT 物理键格式。旧单键仍是单成员；组合成员用 `+` 分隔。
 ///
@@ -454,7 +555,7 @@ fn ptt_key_config(setting: &str) -> PttKeyConfig {
         .any(|code| matches!(*code, "XButton1" | "XButton2" | "MButton"));
     let main_key_count = codes.len() - modifier_mask.count_ones() as usize;
     let valid_shape = if codes.len() == 1 {
-        SINGLE_KEY_TABLE.iter().any(|(single, _)| single == &codes[0])
+        single_key_vk(codes[0]).is_some()
     } else {
         !mouse_member
             && main_key_count <= 1
@@ -479,10 +580,11 @@ fn vk_codes_for_setting(setting: &str) -> Vec<u32> {
 
 /// Check if a shortcut setting is a single key (handled by hook) vs combo (handled by global_shortcut).
 pub fn is_single_key_setting(setting: &str) -> bool {
-    SINGLE_KEY_TABLE.iter().any(|(single, _)| *single == setting)
+    single_key_vk(setting).is_some()
 }
 
 /// 该设置是否为鼠标侧键（由低级鼠标钩子处理，而非键盘钩子）。
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_mouse_button_setting(setting: &str) -> bool {
     matches!(setting, "XButton1" | "XButton2" | "MButton")
 }
@@ -510,6 +612,7 @@ fn is_mouse_vk(vk: u32) -> bool {
 ///     键盘管理器、外设驱动宏把别的键映射过来。后者走 SendInput，带 injected 标志；
 ///     不开例外的话这类用户会遇到「绑得上、按下去没反应、日志里也没有任何记录」，
 ///     排查起来毫无线索。误判的代价只是某个程序模拟 F13 时多弹一次悬浮窗。
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_injection_exempt_vk(vk: u32) -> bool {
     matches!(vk, 0xA6 | 0xA7) || (0x7C..=0x87).contains(&vk)
 }
@@ -626,7 +729,7 @@ struct HookSharedState {
 }
 
 /// Message sent from the hook callback (non-blocking) to the dispatcher thread.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[allow(dead_code)]
 enum HookAction {
     PttDown { vk: u32, gen: u64 },
@@ -640,6 +743,9 @@ enum HookAction {
     Shutdown,
     /// 快捷键录制期间捕获到的鼠标侧键（vk=0x05/0x06），用于让设置页绑定侧键。
     MouseCaptured { vk: u32 },
+    /// 切换润色模式。只有 mac 的 event tap 会发：系统快捷键接不住的、只带 ⌥ / ⇧ 的组合键
+    /// （见 keyboard/macos.rs 的 TAP_COMBOS）。Windows 上这类组合仍由 global_shortcut 处理。
+    PresetSwitch { preset_id: String },
 }
 
 const PTT_RELEASING_BIT: u64 = 1 << 63;
@@ -777,6 +883,11 @@ fn ptt_modifier_flags(setting: &str) -> (bool, bool, bool, bool) {
     (alt, ctrl, shift, meta)
 }
 
+#[cfg(target_os = "macos")]
+unsafe fn is_ptt_member_physically_down(vk: u32) -> bool {
+    macos::is_physically_down(vk)
+}
+
 #[cfg(windows)]
 unsafe fn is_ptt_member_physically_down(vk: u32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -805,7 +916,18 @@ pub fn ptt_physical_key_states(codes: &[String]) -> Vec<bool> {
             .collect();
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        return codes
+            .iter()
+            .map(|code| {
+                vk_for_ptt_code(code)
+                    .is_some_and(|vk| unsafe { is_ptt_member_physically_down(vk) })
+            })
+            .collect();
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         vec![false; codes.len()]
     }
@@ -813,7 +935,7 @@ pub fn ptt_physical_key_states(codes: &[String]) -> Vec<bool> {
 
 /// 新成员 down 到来前，先清掉其它成员中物理上已经松开的残位。
 /// 这既覆盖录音结束后的漏 up，也避免在 1.5 秒后台看门狗窗口内误拼出完整组合。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe fn reconcile_stale_ptt_members_before_down(
     state: &HookSharedState,
     current_index: usize,
@@ -833,7 +955,7 @@ unsafe fn reconcile_stale_ptt_members_before_down(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn queue_ptt_release(
     sender: &std::sync::mpsc::Sender<HookAction>,
     active_generation: &AtomicU64,
@@ -863,7 +985,7 @@ fn queue_ptt_release(
 /// 活动代次可能因任一成员正常 up 而结束，但其它成员的 up 仍可能丢失；如果只让录音
 /// watchdog 工作到代次结束，残留位会把下一次单键误拼成完整组合。此线程存活期等于 hook，
 /// 会持续清理每个已物理松开且 repeat 静默足够久的成员，并在仍有活动代次时补发一次 up。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn spawn_ptt_member_watchdog(
     state: Arc<HookSharedState>,
     action_tx: std::sync::mpsc::Sender<HookAction>,
@@ -970,7 +1092,7 @@ fn emit_ptt_release(state: &HookSharedState, vk: u32, gen: u64, reason: &'static
     let _ = state.app_handle.emit("ptt-up", &event);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn spawn_ptt_release_watchdog(
     state: Arc<HookSharedState>,
     action_tx: std::sync::mpsc::Sender<HookAction>,
@@ -1140,10 +1262,10 @@ fn spawn_ptt_release_watchdog(
 /// RAII 计时器：测量 `low_level_keyboard_proc` 单次调用耗时，drop 时更新
 /// `MAX_CALLBACK_DURATION_US`。用 Drop 而非在每个 return 点手写更新，这样
 /// 无论函数从哪条路径返回都会被覆盖到，不会漏记。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct CallbackTimer(std::time::Instant);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for CallbackTimer {
     fn drop(&mut self) {
         let elapsed_us = self.0.elapsed().as_micros() as u64;
@@ -1183,8 +1305,9 @@ pub fn write_health_snapshot(reason: &str) {
     let max_dur_us = MAX_CALLBACK_DURATION_US.load(Ordering::SeqCst);
     crate::commands::system::write_log_line(&format!(
         "[ptt-watchdog] reason={} hook_running={} dispatcher_alive={} last_callback_age_ms={} \
-         try_send_fail_count={} max_callback_duration_us={}",
+         try_send_fail_count={} max_callback_duration_us={} hook_refreshes={}",
         reason, hook_running, dispatcher_alive, last_cb_age_ms, fail_count, max_dur_us,
+        HOOK_REFRESH_COUNT.load(Ordering::SeqCst),
     ));
 }
 
@@ -1197,8 +1320,51 @@ pub fn spawn_health_watchdog() {
     let _ = thread::Builder::new()
         .name("ptt-watchdog".to_string())
         .spawn(|| {
+            // last_refresh_ms 只有 Windows 的「钩子被摘」判据用得到
+            #[cfg_attr(not(windows), allow(unused_mut, unused_variables))]
+            let mut last_refresh_ms: i64 = 0;
+            let mut refresh_logged_at_ms: i64 = 0;
             loop {
-                thread::sleep(std::time::Duration::from_secs(60));
+                // 15 秒查一次：钩子被摘后最多一刻钟内（有输入的前提下）就能装回来。
+                // 采样本身只是几次原子读和一次 GetLastInputInfo。
+                thread::sleep(std::time::Duration::from_secs(15));
+
+                // macOS 不会静默摘钩子，但会在回调超时 / 用户输入保护时把 tap 停用
+                // （回调里收到 kCGEventTapDisabledBy* 时会立刻重开，这里是兜底）。
+                #[cfg(target_os = "macos")]
+                if HOOK_RUNNING.load(Ordering::SeqCst) && macos::reenable_tap_if_disabled() {
+                    HOOK_REFRESH_COUNT.fetch_add(1, Ordering::SeqCst);
+                    if now_ms() - refresh_logged_at_ms >= 30 * 60_000 {
+                        refresh_logged_at_ms = now_ms();
+                        crate::commands::system::write_log_line(&format!(
+                            "[ptt-watchdog] event tap was disabled by the system; re-enabled, total refreshes={}",
+                            HOOK_REFRESH_COUNT.load(Ordering::SeqCst),
+                        ));
+                    }
+                }
+
+                #[cfg(windows)]
+                if HOOK_RUNNING.load(Ordering::SeqCst) && now_ms() - last_refresh_ms >= 60_000 {
+                    let last_cb = LAST_CALLBACK_MS.load(Ordering::SeqCst);
+                    let callback_age = if last_cb == 0 { -1 } else { now_ms() - last_cb };
+                    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+                    if let Some(input_age) = last_input_age_ms() {
+                        if tid != 0 && hook_looks_removed(callback_age, input_age) {
+                            last_refresh_ms = now_ms();
+                            unsafe {
+                                let _ = PostThreadMessageW(tid, WM_SAYIT_REFRESH_HOOKS, WPARAM(0), LPARAM(0));
+                            }
+                            // 只动鼠标时每分钟都会走到这里，日志半小时最多一行。
+                            if now_ms() - refresh_logged_at_ms >= 30 * 60_000 {
+                                refresh_logged_at_ms = now_ms();
+                                crate::commands::system::write_log_line(&format!(
+                                    "[ptt-watchdog] input without hook callback (callback_age_ms={} input_age_ms={}); reinstalling hooks, total refreshes={}",
+                                    callback_age, input_age, HOOK_REFRESH_COUNT.load(Ordering::SeqCst),
+                                ));
+                            }
+                        }
+                    }
+                }
 
                 let hook_running = HOOK_RUNNING.load(Ordering::SeqCst);
                 let dispatcher_alive = DISPATCHER_ALIVE.load(Ordering::SeqCst);
@@ -1222,216 +1388,15 @@ pub fn spawn_health_watchdog() {
         });
 }
 
-// Thread-local storage for the hook callback
-thread_local! {
-    static HOOK_STATE: std::cell::RefCell<Option<Arc<HookSharedState>>> = std::cell::RefCell::new(None);
-    /// Non-blocking channel sender for offloading work from the hook callback.
-    static HOOK_ACTION_TX: std::cell::RefCell<Option<std::sync::mpsc::Sender<HookAction>>> = std::cell::RefCell::new(None);
-}
-
-pub struct KeyboardHookManager {
-    hook_thread_id: Mutex<Option<u32>>,
-    hook_thread: Mutex<Option<thread::JoinHandle<()>>>,
-    shared_state: Mutex<Option<Arc<HookSharedState>>>,
-    running: AtomicBool,
-}
-
-impl KeyboardHookManager {
-    pub fn new() -> Self {
-        Self {
-            hook_thread_id: Mutex::new(None),
-            hook_thread: Mutex::new(None),
-            shared_state: Mutex::new(None),
-            running: AtomicBool::new(false),
-        }
-    }
-
-    /// Start the keyboard hook with PTT, hands-free, and AI-cleanup single-key settings.
-    pub fn start(&self, app: &AppHandle, ptt_setting: &str, hf_setting: &str, ai_toggle_setting: &str) {
-        crate::commands::system::write_log_line(&format!(
-            "[ptt-lifecycle] start() called ptt_setting={} hf_setting={} ai_toggle_setting={}",
-            ptt_setting, hf_setting, ai_toggle_setting,
-        ));
-        let has_hook_thread = self.hook_thread.lock().unwrap().is_some();
-        if self.running.load(Ordering::SeqCst) || has_hook_thread {
-            self.stop();
-        }
-
-        let ptt_config = ptt_key_config(ptt_setting);
-        let hf_vk_codes = if is_single_key_setting(hf_setting) {
-            vk_codes_for_setting(hf_setting)
-        } else {
-            vec![] // combo key — handled by global_shortcut, not hook
-        };
-        let ai_toggle_vk_codes = if is_single_key_setting(ai_toggle_setting) {
-            vk_codes_for_setting(ai_toggle_setting)
-        } else {
-            vec![] // combo key — handled by global_shortcut, not hook
-        };
-        let ptt_full_mask = if ptt_config.vk_codes.is_empty() {
-            0
-        } else {
-            (1_u64 << ptt_config.vk_codes.len()) - 1
-        };
-        let ptt_last_down_ms = (0..ptt_config.vk_codes.len())
-            .map(|_| AtomicI64::new(0))
-            .collect();
-
-        let state = Arc::new(HookSharedState {
-            ptt_vk_codes: ptt_config.vk_codes,
-            ptt_setting: ptt_config.setting,
-            ptt_pressed_mask: AtomicU64::new(0),
-            ptt_full_mask,
-            ptt_modifier_mask: ptt_config.modifier_mask,
-            ptt_consumed_down_mask: AtomicU64::new(0),
-            ptt_active_generation: AtomicU64::new(0),
-            ptt_generation: AtomicU64::new(0),
-            ptt_last_down_ms,
-            ptt_hook_alive: AtomicBool::new(true),
-            hands_free_active: AtomicBool::new(false),
-            hf_key_down: AtomicBool::new(false),
-            hf_vk_codes,
-            hf_setting: hf_setting.to_string(),
-            ai_toggle_key_down: AtomicBool::new(false),
-            ai_toggle_vk_codes,
-            ai_toggle_setting: ai_toggle_setting.to_string(),
-            app_handle: app.clone(),
-        });
-
-        *self.shared_state.lock().unwrap() = Some(state.clone());
-        self.running.store(true, Ordering::SeqCst);
-
-        let state_for_thread = state.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<u32>();
-
-        let hook_thread = thread::spawn(move || {
-            Self::hook_thread(state_for_thread, tx);
-        });
-        *self.hook_thread.lock().unwrap() = Some(hook_thread);
-
-        // Wait for the thread to report its ID
-        if let Ok(thread_id) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            *self.hook_thread_id.lock().unwrap() = Some(thread_id);
-            HOOK_RUNNING.store(true, Ordering::SeqCst);
-            log::info!("Keyboard hook started, thread_id={}", thread_id);
-            crate::commands::system::write_log_line(&format!(
-                "[ptt-lifecycle] hook started OK thread_id={}", thread_id,
-            ));
-        } else {
-            log::error!("Keyboard hook thread failed to start");
-            crate::commands::system::write_log_line(
-                "[ptt-lifecycle] hook FAILED to start (rx.recv_timeout expired after 5s)"
-            );
-            self.running.store(false, Ordering::SeqCst);
-            HOOK_RUNNING.store(false, Ordering::SeqCst);
-        }
-    }
-
-    /// Stop the keyboard hook
-    pub fn stop(&self) {
-        crate::commands::system::write_log_line("[ptt-lifecycle] stop() called");
-        self.running.store(false, Ordering::SeqCst);
-        HOOK_RUNNING.store(false, Ordering::SeqCst);
-
-        // 先清成员位，但不在调用线程清活动代次。hook 线程退出时会在最后一个 callback
-        // 完成后，用同一个 sender 依次排入配对 up 和 Shutdown，避免 stop 与 down 入队竞态。
-        #[cfg(windows)]
-        if let Some(state) = self.shared_state.lock().unwrap().as_ref() {
-            let had_active = state.ptt_active_generation.load(Ordering::SeqCst) != 0;
-            clear_ptt_members(state);
-
-            if had_active {
-                // 保留既有的 synthetic keyup，用于清理由旧版本遗留在 Windows 中的状态。
-                // 鼠标侧键不涉及键盘状态，无需（也不能）补发键盘 keyup。
-                if !is_mouse_button_setting(&state.ptt_setting) {
-                    for &vk in &state.ptt_vk_codes {
-                        unsafe {
-                            use windows::Win32::UI::Input::KeyboardAndMouse::*;
-                            let mut input = INPUT {
-                                r#type: INPUT_KEYBOARD,
-                                ..std::mem::zeroed()
-                            };
-                            input.Anonymous.ki = KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(vk as u16),
-                                dwFlags: KEYEVENTF_KEYUP,
-                                ..std::mem::zeroed()
-                            };
-                            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-                        }
-                    }
-                    log::info!("[ptt] sent synthetic keyup on stop to clear keyboard state");
-                }
-            }
-        }
-
-        if let Some(thread_id) = self.hook_thread_id.lock().unwrap().take() {
-            #[cfg(windows)]
-            unsafe {
-                let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
-        }
-
-        // 等 hook 线程卸载钩子，并等它内部的 dispatcher 处理 Shutdown 后真正退出。
-        // 这是重配的跨实例屏障：旧实例不可能在新实例 ptt-down 之后再发旧 ptt-up。
-        if let Some(hook_thread) = self.hook_thread.lock().unwrap().take() {
-            if hook_thread.join().is_err() {
-                crate::commands::system::write_log_line(
-                    "[ptt-lifecycle] hook thread panicked while stopping",
-                );
-            }
-        }
-
-        #[cfg(windows)]
-        if let Some(state) = self.shared_state.lock().unwrap().as_ref() {
-            // 安装失败/panic 时 hook 线程可能没机会排 up；至少不要把 native 状态留住。
-            clear_ptt_members(state);
-            let _ = clear_ptt_press(&state.ptt_active_generation);
-        }
-        *self.shared_state.lock().unwrap() = None;
-    }
-
-    /// Reconfigure with new PTT, hands-free, and AI-cleanup settings.
-    pub fn reconfigure(&self, app: &AppHandle, ptt_setting: &str, hf_setting: &str, ai_toggle_setting: &str) {
-        let count = RECONFIGURE_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
-        crate::commands::system::write_log_line(&format!(
-            "[ptt-lifecycle] reconfigure() #{} ptt_setting={} hf_setting={} ai_toggle_setting={} — waiting for old hook shutdown",
-            count, ptt_setting, hf_setting, ai_toggle_setting,
-        ));
-        self.stop();
-        // stop() 已 join 旧 hook 与 dispatcher，可直接启动新实例。
-        self.start(app, ptt_setting, hf_setting, ai_toggle_setting);
-    }
-
-    /// Set hands-free mode active (suppresses PTT up events temporarily)
-    #[allow(dead_code)]
-    pub fn set_hands_free(&self, active: bool) {
-        if let Some(state) = self.shared_state.lock().unwrap().as_ref() {
-            state.hands_free_active.store(active, Ordering::SeqCst);
-            if active {
-                clear_ptt_members(state);
-                let _ = clear_ptt_press(&state.ptt_active_generation);
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    fn hook_thread(state: Arc<HookSharedState>, tx: std::sync::mpsc::Sender<u32>) {
-        use windows::Win32::System::Threading::GetCurrentThreadId;
-
-        log::info!(
-            "keyboard hook thread starting, ptt_setting={} vk_codes={:?}",
-            state.ptt_setting, state.ptt_vk_codes
-        );
-
-        // 无界 mpsc::Sender::send 不会等待消费者，可安全用于低级 hook 回调；相比原来的
-        // 64 槽 sync_channel，它不会被按住热键产生的诊断 repeat 填满而丢失关键 up。
-        let (action_tx, action_rx) = std::sync::mpsc::channel::<HookAction>();
-        let watchdog_action_tx = action_tx.clone();
-        let member_watchdog = spawn_ptt_member_watchdog(state.clone(), action_tx.clone());
-
-        // Spawn dispatcher thread — handles logging and emit (potentially blocking ops)
-        let dispatch_state = state.clone();
-        let dispatcher_thread = thread::Builder::new()
+/// Dispatcher 线程：日志与 emit（可能阻塞）都在这里做，钩子回调只往队列里投递。
+/// Windows 的低级钩子与 macOS 的 event tap 共用这一份，事件名和载荷只有一处定义。
+#[cfg(any(windows, target_os = "macos"))]
+fn spawn_dispatcher(
+    dispatch_state: Arc<HookSharedState>,
+    action_rx: std::sync::mpsc::Receiver<HookAction>,
+    watchdog_action_tx: std::sync::mpsc::Sender<HookAction>,
+) -> thread::JoinHandle<()> {
+        thread::Builder::new()
             .name("ptt-dispatcher".to_string())
             .spawn(move || {
             // Guard 存活期 = 本线程存活期；线程正常退出或 panic 展开都会触发 Drop，
@@ -1520,6 +1485,8 @@ impl KeyboardHookManager {
                             0x06 => "XButton2",
                             0xA6 => "BrowserBack",
                             0xA7 => "BrowserForward",
+                            // mac 的 Fn / 🌐 键（内部 ID 0xFF，只有 mac 会产生）
+                            0xFF => "Fn",
                             _ => "",
                         };
                         crate::commands::system::write_log_line(
@@ -1530,6 +1497,15 @@ impl KeyboardHookManager {
                             "vk": vk,
                         }));
                     }
+                    HookAction::PresetSwitch { preset_id } => {
+                        crate::commands::system::write_log_line(
+                            &format!("[RUST] [preset] switch preset={} (event tap)", preset_id)
+                        );
+                        // 载荷与 commands/shortcuts.rs 里系统快捷键发的一致
+                        let _ = dispatch_state.app_handle.emit("switch-preset", serde_json::json!({
+                            "presetId": preset_id,
+                        }));
+                    }
                 }
             }
             log::info!("[ptt] dispatcher thread exited");
@@ -1537,7 +1513,228 @@ impl KeyboardHookManager {
                 "[ptt-dispatcher] thread exited (shutdown or all senders dropped)"
             );
             // _alive_guard drops here, flips DISPATCHER_ALIVE back to false.
-        }).expect("failed to spawn ptt-dispatcher thread");
+        }).expect("failed to spawn ptt-dispatcher thread")
+}
+
+// Thread-local storage for the hook callback
+thread_local! {
+    static HOOK_STATE: std::cell::RefCell<Option<Arc<HookSharedState>>> = std::cell::RefCell::new(None);
+    /// Non-blocking channel sender for offloading work from the hook callback.
+    static HOOK_ACTION_TX: std::cell::RefCell<Option<std::sync::mpsc::Sender<HookAction>>> = std::cell::RefCell::new(None);
+}
+
+pub struct KeyboardHookManager {
+    hook_thread_id: Mutex<Option<u32>>,
+    hook_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    shared_state: Mutex<Option<Arc<HookSharedState>>>,
+    running: AtomicBool,
+}
+
+impl KeyboardHookManager {
+    pub fn new() -> Self {
+        Self {
+            hook_thread_id: Mutex::new(None),
+            hook_thread: Mutex::new(None),
+            shared_state: Mutex::new(None),
+            running: AtomicBool::new(false),
+        }
+    }
+
+    /// Start the keyboard hook with PTT, hands-free, and AI-cleanup single-key settings.
+    pub fn start(&self, app: &AppHandle, ptt_setting: &str, hf_setting: &str, ai_toggle_setting: &str) {
+        crate::commands::system::write_log_line(&format!(
+            "[ptt-lifecycle] start() called ptt_setting={} hf_setting={} ai_toggle_setting={}",
+            ptt_setting, hf_setting, ai_toggle_setting,
+        ));
+        let has_hook_thread = self.hook_thread.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some();
+        if self.running.load(Ordering::SeqCst) || has_hook_thread {
+            self.stop();
+        }
+
+        let ptt_config = ptt_key_config(ptt_setting);
+        let hf_vk_codes = if is_single_key_setting(hf_setting) {
+            vk_codes_for_setting(hf_setting)
+        } else {
+            vec![] // combo key — handled by global_shortcut, not hook
+        };
+        let ai_toggle_vk_codes = if is_single_key_setting(ai_toggle_setting) {
+            vk_codes_for_setting(ai_toggle_setting)
+        } else {
+            vec![] // combo key — handled by global_shortcut, not hook
+        };
+        let ptt_full_mask = if ptt_config.vk_codes.is_empty() {
+            0
+        } else {
+            (1_u64 << ptt_config.vk_codes.len()) - 1
+        };
+        let ptt_last_down_ms = (0..ptt_config.vk_codes.len())
+            .map(|_| AtomicI64::new(0))
+            .collect();
+
+        let state = Arc::new(HookSharedState {
+            ptt_vk_codes: ptt_config.vk_codes,
+            ptt_setting: ptt_config.setting,
+            ptt_pressed_mask: AtomicU64::new(0),
+            ptt_full_mask,
+            ptt_modifier_mask: ptt_config.modifier_mask,
+            ptt_consumed_down_mask: AtomicU64::new(0),
+            ptt_active_generation: AtomicU64::new(0),
+            ptt_generation: AtomicU64::new(0),
+            ptt_last_down_ms,
+            ptt_hook_alive: AtomicBool::new(true),
+            hands_free_active: AtomicBool::new(false),
+            hf_key_down: AtomicBool::new(false),
+            hf_vk_codes,
+            hf_setting: hf_setting.to_string(),
+            ai_toggle_key_down: AtomicBool::new(false),
+            ai_toggle_vk_codes,
+            ai_toggle_setting: ai_toggle_setting.to_string(),
+            app_handle: app.clone(),
+        });
+
+        *self.shared_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state.clone());
+        self.running.store(true, Ordering::SeqCst);
+
+        let state_for_thread = state.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+
+        let hook_thread = thread::spawn(move || {
+            Self::hook_thread(state_for_thread, tx);
+        });
+        *self.hook_thread.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook_thread);
+
+        // Wait for the thread to report its ID
+        if let Ok(thread_id) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            *self.hook_thread_id.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(thread_id);
+            HOOK_RUNNING.store(true, Ordering::SeqCst);
+            log::info!("Keyboard hook started, thread_id={}", thread_id);
+            crate::commands::system::write_log_line(&format!(
+                "[ptt-lifecycle] hook started OK thread_id={}", thread_id,
+            ));
+        } else {
+            log::error!("Keyboard hook thread failed to start");
+            crate::commands::system::write_log_line(
+                "[ptt-lifecycle] hook FAILED to start (rx.recv_timeout expired after 5s)"
+            );
+            self.running.store(false, Ordering::SeqCst);
+            HOOK_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Stop the keyboard hook
+    pub fn stop(&self) {
+        crate::commands::system::write_log_line("[ptt-lifecycle] stop() called");
+        self.running.store(false, Ordering::SeqCst);
+        HOOK_RUNNING.store(false, Ordering::SeqCst);
+
+        // 先清成员位，但不在调用线程清活动代次。hook 线程退出时会在最后一个 callback
+        // 完成后，用同一个 sender 依次排入配对 up 和 Shutdown，避免 stop 与 down 入队竞态。
+        #[cfg(windows)]
+        if let Some(state) = self.shared_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+            let had_active = state.ptt_active_generation.load(Ordering::SeqCst) != 0;
+            clear_ptt_members(state);
+
+            if had_active {
+                // 保留既有的 synthetic keyup，用于清理由旧版本遗留在 Windows 中的状态。
+                // 鼠标侧键不涉及键盘状态，无需（也不能）补发键盘 keyup。
+                if !is_mouse_button_setting(&state.ptt_setting) {
+                    for &vk in &state.ptt_vk_codes {
+                        unsafe {
+                            use windows::Win32::UI::Input::KeyboardAndMouse::*;
+                            let mut input = INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                ..std::mem::zeroed()
+                            };
+                            input.Anonymous.ki = KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(vk as u16),
+                                dwFlags: KEYEVENTF_KEYUP,
+                                ..std::mem::zeroed()
+                            };
+                            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                        }
+                    }
+                    log::info!("[ptt] sent synthetic keyup on stop to clear keyboard state");
+                }
+            }
+        }
+
+        // macOS：我们从不吞修饰键，系统的键盘状态不会被留住，不需要补发 keyup。
+        #[cfg(target_os = "macos")]
+        if let Some(state) = self.shared_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+            clear_ptt_members(state);
+        }
+
+        if let Some(thread_id) = self.hook_thread_id.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
+            #[cfg(windows)]
+            unsafe {
+                let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = thread_id;
+                macos::request_tap_thread_stop();
+            }
+        }
+
+        // 等 hook 线程卸载钩子，并等它内部的 dispatcher 处理 Shutdown 后真正退出。
+        // 这是重配的跨实例屏障：旧实例不可能在新实例 ptt-down 之后再发旧 ptt-up。
+        if let Some(hook_thread) = self.hook_thread.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
+            if hook_thread.join().is_err() {
+                crate::commands::system::write_log_line(
+                    "[ptt-lifecycle] hook thread panicked while stopping",
+                );
+            }
+        }
+
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(state) = self.shared_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+            // 安装失败/panic 时 hook 线程可能没机会排 up；至少不要把 native 状态留住。
+            clear_ptt_members(state);
+            let _ = clear_ptt_press(&state.ptt_active_generation);
+        }
+        *self.shared_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Reconfigure with new PTT, hands-free, and AI-cleanup settings.
+    pub fn reconfigure(&self, app: &AppHandle, ptt_setting: &str, hf_setting: &str, ai_toggle_setting: &str) {
+        let count = RECONFIGURE_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+        crate::commands::system::write_log_line(&format!(
+            "[ptt-lifecycle] reconfigure() #{} ptt_setting={} hf_setting={} ai_toggle_setting={} — waiting for old hook shutdown",
+            count, ptt_setting, hf_setting, ai_toggle_setting,
+        ));
+        self.stop();
+        // stop() 已 join 旧 hook 与 dispatcher，可直接启动新实例。
+        self.start(app, ptt_setting, hf_setting, ai_toggle_setting);
+    }
+
+    /// Set hands-free mode active (suppresses PTT up events temporarily)
+    #[allow(dead_code)]
+    pub fn set_hands_free(&self, active: bool) {
+        if let Some(state) = self.shared_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+            state.hands_free_active.store(active, Ordering::SeqCst);
+            if active {
+                clear_ptt_members(state);
+                let _ = clear_ptt_press(&state.ptt_active_generation);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn hook_thread(state: Arc<HookSharedState>, tx: std::sync::mpsc::Sender<u32>) {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+
+        log::info!(
+            "keyboard hook thread starting, ptt_setting={} vk_codes={:?}",
+            state.ptt_setting, state.ptt_vk_codes
+        );
+
+        // 无界 mpsc::Sender::send 不会等待消费者，可安全用于低级 hook 回调；相比原来的
+        // 64 槽 sync_channel，它不会被按住热键产生的诊断 repeat 填满而丢失关键 up。
+        let (action_tx, action_rx) = std::sync::mpsc::channel::<HookAction>();
+        let watchdog_action_tx = action_tx.clone();
+        let member_watchdog = spawn_ptt_member_watchdog(state.clone(), action_tx.clone());
+
+        let dispatcher_thread = spawn_dispatcher(state.clone(), action_rx, watchdog_action_tx);
 
         // Set thread-local state for the callback
         HOOK_STATE.with(|s| {
@@ -1566,7 +1763,7 @@ impl KeyboardHookManager {
                 }
             };
 
-            let hook = match install_hook() {
+            let mut hook = match install_hook() {
                 Some(h) => h,
                 None => {
                     state.ptt_hook_alive.store(false, Ordering::SeqCst);
@@ -1586,11 +1783,7 @@ impl KeyboardHookManager {
                 }
             };
 
-            // 低级鼠标钩子始终随键盘钩子一起挂上：一是支持侧键做 PTT/免提，二是设置页
-            // 录制侧键时需要靠它在 OS 层把侧键吞掉（否则 webview 会先把侧键当“后退”）。
-            // 它与键盘钩子共用本线程的同一个消息循环；回调对鼠标移动等有最前置的快速放行，
-            // 开销可忽略。只有真正命中侧键（录制捕获 / 已绑为热键）时才会吞事件。
-            let mouse_hook: Option<windows::Win32::UI::WindowsAndMessaging::HHOOK> =
+            let install_mouse_hook = || -> Option<windows::Win32::UI::WindowsAndMessaging::HHOOK> {
                 match SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0) {
                     Ok(h) => {
                         log::info!("SetWindowsHookExW(WH_MOUSE_LL) succeeded: {:?}", h.0);
@@ -1606,18 +1799,59 @@ impl KeyboardHookManager {
                         ));
                         None
                     }
-                };
+                }
+            };
+            let mut mouse_hook = if needs_mouse_hook(
+                &state.ptt_vk_codes,
+                &state.hf_vk_codes,
+                &state.ai_toggle_vk_codes,
+                SHORTCUT_CAPTURE.load(Ordering::SeqCst),
+            ) {
+                install_mouse_hook()
+            } else {
+                crate::commands::system::write_log_line(
+                    "[ptt-lifecycle] mouse hook not installed (no mouse button is bound)",
+                );
+                None
+            };
 
             let thread_id = GetCurrentThreadId();
             let _ = tx.send(thread_id);
+            HOOK_THREAD_ID.store(thread_id, Ordering::SeqCst);
             log::info!("keyboard hook message loop starting on thread {}", thread_id);
+            // 消息循环开始前录制可能已经打开（那条消息发给了旧线程或还没线程），补一次。
+            if mouse_hook.is_none() && SHORTCUT_CAPTURE.load(Ordering::SeqCst) {
+                mouse_hook = install_mouse_hook();
+            }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.hwnd.0.is_null() && msg.message == WM_SAYIT_NEED_MOUSE_HOOK {
+                    if mouse_hook.is_none() {
+                        mouse_hook = install_mouse_hook();
+                    }
+                    continue;
+                }
+                if msg.hwnd.0.is_null() && msg.message == WM_SAYIT_REFRESH_HOOKS {
+                    // 先装新的再卸旧的：这段代码跑在消息循环线程上，期间不会处理任何钩子回调。
+                    if let Some(new_hook) = install_hook() {
+                        let _ = UnhookWindowsHookEx(hook);
+                        hook = new_hook;
+                    }
+                    if let Some(old_mouse) = mouse_hook {
+                        if let Some(new_mouse) = install_mouse_hook() {
+                            let _ = UnhookWindowsHookEx(old_mouse);
+                            mouse_hook = Some(new_mouse);
+                        }
+                    }
+                    HOOK_REFRESH_COUNT.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
 
+            let _ = HOOK_THREAD_ID.compare_exchange(thread_id, 0, Ordering::SeqCst, Ordering::SeqCst);
             log::info!("keyboard hook message loop exited");
             let _ = UnhookWindowsHookEx(hook);
             if let Some(mh) = mouse_hook {
@@ -1661,7 +1895,13 @@ impl KeyboardHookManager {
         }
     }
 
-    #[cfg(not(windows))]
+    /// macOS：CGEventTap，见 keyboard/macos.rs。
+    #[cfg(target_os = "macos")]
+    fn hook_thread(state: Arc<HookSharedState>, tx: std::sync::mpsc::Sender<u32>) {
+        macos::hook_thread(state, tx);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn hook_thread(_state: Arc<HookSharedState>, tx: std::sync::mpsc::Sender<u32>) {
         let _ = tx.send(0);
         // No-op on non-Windows
@@ -2269,9 +2509,9 @@ mod tests {
         press_ptt_member, ptt_key_config, release_ptt_member, set_card_hotkeys,
         set_escape_action_mode, should_consume_combo_main_down, single_key_requires_bare_press,
         CARD_HOTKEY_COPY, CARD_HOTKEY_DEADLINE_MS, CARD_HOTKEY_FOREGROUND, DEFAULT_PTT_SETTING,
-        DEFAULT_PTT_VK, SINGLE_KEY_TABLE,
+        DEFAULT_PTT_VK, SINGLE_KEY_TABLE, needs_mouse_hook, hook_looks_removed,
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     use super::queue_ptt_release;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -2482,7 +2722,7 @@ mod tests {
         assert!(complete_ptt_release(&active_generation, new_gen));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn disconnected_dispatcher_releases_native_ptt_state() {
         let active_generation = AtomicU64::new(0);
@@ -2513,6 +2753,32 @@ mod tests {
         assert_eq!(active_generation.load(Ordering::SeqCst), active_gen);
         assert_eq!(claim_ptt_release(&active_generation, Some(active_gen)), Some(active_gen));
         assert!(complete_ptt_release(&active_generation, active_gen));
+    }
+
+    #[test]
+    fn hook_removal_is_suspected_only_when_input_outran_the_callback() {
+        // 按键刚经过钩子：回调和输入一样新
+        assert!(!hook_looks_removed(1_000, 1_000));
+        // 用户已经很久没动：两边差不多一样旧
+        assert!(!hook_looks_removed(600_000, 598_000));
+        // 很久没按键、10 秒前动了下鼠标：也会判成可疑（没装鼠标钩子时的已知误报，代价只是重装一次）
+        assert!(hook_looks_removed(600_000, 590_000));
+        // 2 分钟没回调，但 3 秒前有输入：可能被摘了
+        assert!(hook_looks_removed(120_000, 3_000));
+        // 差距在 5 秒以内不算
+        assert!(!hook_looks_removed(8_000, 4_000));
+        // 还没收到过任何回调（-1）时不判
+        assert!(!hook_looks_removed(-1, 0));
+    }
+
+    #[test]
+    fn mouse_hook_is_only_needed_for_mouse_bindings_or_capture() {
+        let keyboard = [0xA3u32];
+        assert!(!needs_mouse_hook(&keyboard, &[0xA5], &[], false));
+        assert!(needs_mouse_hook(&keyboard, &[0xA5], &[], true));
+        assert!(needs_mouse_hook(&[0x05], &[0xA5], &[], false));
+        assert!(needs_mouse_hook(&keyboard, &[0x06], &[], false));
+        assert!(needs_mouse_hook(&keyboard, &[], &[0x04], false));
     }
 
     /// 鼠标按键清单必须与 `is_mouse_vk` 保持一致。

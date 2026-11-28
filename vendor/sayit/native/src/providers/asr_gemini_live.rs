@@ -51,6 +51,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
+
+use super::stream_page::{PageStreamSession, PAGE_GONE};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite;
 use tungstenite::client::IntoClientRequest;
@@ -409,6 +411,7 @@ static READER: once_cell::sync::Lazy<Arc<Mutex<Option<JoinHandle<()>>>>> =
 static STATE: once_cell::sync::Lazy<Arc<Mutex<Transcript>>> =
     once_cell::sync::Lazy::new(|| Arc::new(Mutex::new(Transcript::default())));
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static PAGE_SESSION: PageStreamSession = PageStreamSession::new();
 
 /// 打开流式会话。热词参数收下但目前不用 —— Live API 这条路没有公开的热词字段，
 /// 保留参数是为了和其他流式供应商的 open 签名一致（前端统一传）。
@@ -419,18 +422,30 @@ pub async fn gemini_live_open(
     hotwords: Option<Vec<String>>,
     realtime: Option<bool>,
 ) -> Result<(), String> {
+    let epoch = crate::main_page_epoch();
     let realtime = realtime.unwrap_or(false);
-    cleanup().await;
+    close_through_page(epoch).await;
+    if crate::main_page_epoch() != epoch {
+        return Err(PAGE_GONE.into());
+    }
 
     let hotword_count = hotwords.as_ref().map(|h| h.len()).unwrap_or(0);
-    let (ws, model) = open_session(&config).await?;
+    let (mut ws, model) = open_session(&config).await?;
+
+    // VoiceHub：等网络的这段时间里页面可能已经没了（渲染进程退出、窗口重建）。旧页面发起的连接
+    // 不提交——否则它会作为一个没人认领的会话一直挂着，往新页面推它的识别结果。
+    let Some(mut owner) = PAGE_SESSION.lock_current(epoch, &crate::MAIN_PAGE_EPOCH).await else {
+        let _ = ws.close(None).await;
+        return Err(PAGE_GONE.into());
+    };
 
     let (sink, stream) = ws.split();
     *STATE.lock().await = Transcript::default();
     *SINK.lock().await = Some(sink);
-    let handle = tokio::spawn(run_reader(stream, app, STATE.clone(), realtime));
+    let handle = tokio::spawn(run_reader(stream, app, STATE.clone(), realtime, epoch));
     *READER.lock().await = Some(handle);
     ACTIVE.store(true, Ordering::SeqCst);
+    *owner = Some(epoch);
     diag::log(
         SCOPE,
         "stream_open",
@@ -447,6 +462,7 @@ async fn run_reader(
     app: AppHandle,
     state: Arc<Mutex<Transcript>>,
     realtime: bool,
+    epoch: u64,
 ) {
     let mut emitted = 0usize;
     let mut ended_cleanly = false;
@@ -486,10 +502,12 @@ async fn run_reader(
                     if emitted == 1 {
                         diag::log(SCOPE, "first_partial", "");
                     }
-                    let _ = app.emit(
-                        "asr-partial",
-                        serde_json::json!({ "text": display, "provider": "gemini_live" }),
-                    );
+                    if crate::main_page_epoch() == epoch {
+                        let _ = app.emit(
+                            "asr-partial",
+                            serde_json::json!({ "text": display, "provider": "gemini_live" }),
+                        );
+                    }
                 }
             }
             Applied::Finished | Applied::Failed => {
@@ -526,6 +544,7 @@ async fn cleanup() {
     }
     if let Some(handle) = READER.lock().await.take() {
         handle.abort();
+        let _ = handle.await;
     }
     *STATE.lock().await = Transcript::default();
 }
@@ -556,6 +575,7 @@ pub async fn gemini_live_send(pcm_b64: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn gemini_live_finish() -> Result<String, String> {
+    let epoch = crate::main_page_epoch();
     if !ACTIVE.load(Ordering::SeqCst) {
         return Err(diag::fail(
             SCOPE,
@@ -585,6 +605,9 @@ pub async fn gemini_live_finish() -> Result<String, String> {
 
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
+        if crate::main_page_epoch() != epoch {
+            return Err(PAGE_GONE.into());
+        }
         {
             let st = STATE.lock().await;
             if st.finished {
@@ -592,7 +615,7 @@ pub async fn gemini_live_finish() -> Result<String, String> {
                 let text = st.display().trim().to_string();
                 let chunks = st.final_events;
                 drop(st);
-                cleanup().await;
+                close_through_page(epoch).await;
                 // 已经识别出文字就交回去，哪怕收尾时断了 —— 丢掉它等于让用户白说一遍。
                 if !text.is_empty() {
                     if let Some(err) = &err {
@@ -627,14 +650,18 @@ pub async fn gemini_live_finish() -> Result<String, String> {
         "finish_timeout",
         &format!("returning partial chars={}", text.chars().count()),
     );
-    cleanup().await;
+    close_through_page(epoch).await;
     Ok(text)
 }
 
 #[tauri::command]
 pub async fn gemini_live_close() -> Result<(), String> {
-    cleanup().await;
+    close_through_page(crate::main_page_epoch()).await;
     Ok(())
+}
+
+pub(crate) async fn close_through_page(epoch: u64) {
+    PAGE_SESSION.close_through(epoch, cleanup()).await;
 }
 
 // ─────────────────────────── 连通性测试 ───────────────────────────

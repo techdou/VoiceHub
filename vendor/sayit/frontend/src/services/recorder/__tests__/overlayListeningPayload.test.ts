@@ -109,3 +109,119 @@ describe('listening 更新必须始终携带布局判据', () => {
     }
   })
 })
+
+/**
+ * 录音时悬浮窗只该收到约 30 次/秒的更新：PCM 在流动时由波形那一路驱动，
+ * 定时器只在长时间没人发过时补位。原来两路各自 33ms，合起来接近 60 次/秒。
+ *
+ * 断言必须落在「带 bars 的帧」上，不能只数总次数：0.2.3 里定时器与波形共用 33ms 阈值，
+ * 每轮都是定时器先抢到名额，总数 30 次/秒照样达标，波形却一帧没发出去（issue #90）。
+ */
+describe('listening 更新频率', () => {
+  beforeEach(() => {
+    mocks.updateOverlay.mockClear()
+    mocks.presentOverlay.mockClear()
+    vi.useFakeTimers()
+  })
+
+  // 3ms ≈ AudioWorklet 每 128 采样一帧（48kHz）；8/10ms ≈ 音频线程按块批量投递
+  it.each([3, 8, 10])('PCM 每 %dms 一帧时，更新全部由波形那一路发出', (stepMs) => {
+    const service = new OverlayService(() => 7)
+    service.startListeningTicker(0)
+    mocks.updateOverlay.mockClear()
+    for (let t = 0; t < 1000; t += stepMs) {
+      vi.advanceTimersByTime(stepMs)
+      service.pushListeningBars([3, 5, 8])
+    }
+    const payloads = payloadsFrom()
+    const withBars = payloads.filter((p) => Array.isArray(p.bars)).length
+    expect(withBars).toBeGreaterThanOrEqual(24)
+    expect(payloads.length).toBeLessThanOrEqual(32)
+    // 定时器一次都不该插进来：PCM 流动时它发的帧只会占掉波形的节流名额
+    expect(payloads.length - withBars).toBe(0)
+    service.stopListeningTicker()
+    vi.useRealTimers()
+  })
+
+  it('没有 PCM 时定时器照样推进计时', () => {
+    const service = new OverlayService(() => 7)
+    service.startListeningTicker(0)
+    mocks.updateOverlay.mockClear()
+    vi.advanceTimersByTime(1000)
+    const count = mocks.updateOverlay.mock.calls.length
+    expect(count).toBeGreaterThanOrEqual(3)
+    expect(count).toBeLessThanOrEqual(5)
+    service.stopListeningTicker()
+    vi.useRealTimers()
+  })
+})
+
+/**
+ * 提示音播完必须把 AudioContext 挂起：running 状态的 AudioContext 空闲时也持续耗 CPU，
+ * 正式版从第一次录音起一直多耗约 1.8% 个核（2026-10 实测）。
+ */
+describe('就绪提示音的 AudioContext', () => {
+  class FakeOscillator {
+    onended: (() => void) | null = null
+    frequency = { value: 0 }
+    type = ''
+    connect() {}
+    start() {}
+    stop() {}
+  }
+  class FakeAudioContext {
+    static instances: FakeAudioContext[] = []
+    state: 'running' | 'suspended' | 'closed' = 'running'
+    currentTime = 0
+    destination = {}
+    oscillators: FakeOscillator[] = []
+    suspend = vi.fn(async () => { this.state = 'suspended' })
+    resume = vi.fn(async () => { this.state = 'running' })
+    constructor() { FakeAudioContext.instances.push(this) }
+    createOscillator() { const o = new FakeOscillator(); this.oscillators.push(o); return o }
+    createGain() { return { connect() {}, gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} } } }
+  }
+
+  beforeEach(() => {
+    FakeAudioContext.instances = []
+    vi.stubGlobal('AudioContext', FakeAudioContext)
+  })
+
+  it('播完挂起，下次播放前恢复，只建一个 AudioContext', async () => {
+    const service = new OverlayService(() => 0)
+    service.startListeningTicker(0)
+    service.stopListeningTicker()
+    const ctx = FakeAudioContext.instances[0]
+    expect(ctx).toBeDefined()
+    ctx.oscillators[0].onended?.()
+    expect(ctx.suspend).toHaveBeenCalledTimes(1)
+    expect(ctx.state).toBe('suspended')
+
+    service.startListeningTicker(0)
+    service.stopListeningTicker()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(ctx.resume).toHaveBeenCalledTimes(1)
+    expect(FakeAudioContext.instances).toHaveLength(1)
+    expect(ctx.oscillators).toHaveLength(2)
+    vi.unstubAllGlobals()
+  })
+})
+
+/**
+ * 自定义配色必须随每帧下发，不管当前主题是不是 custom：原生侧对 payload 是整份替换，
+ * 只在部分帧里带的话，重放底稿时悬浮窗会回落到默认配色。
+ */
+describe('自定义波形配色', () => {
+  beforeEach(() => {
+    mocks.updateOverlay.mockClear()
+  })
+
+  it('listening 更新带着规整过的 customWave', async () => {
+    const service = new OverlayService(() => 7)
+    await service.refreshSettings()
+    service.pushListeningBars([3, 5, 8], true)
+    const payload = payloadsFrom()[0]
+    expect(payload.customWave).toEqual({ mode: 'gradient', from: '#a78bfa', to: '#f472b6' })
+  })
+})

@@ -35,7 +35,6 @@ export default defineConfig({
     rollupOptions: { input: {
       main: fileURLToPath(new URL("./index.html", import.meta.url)),
       overlay: fileURLToPath(new URL("./overlay.html", import.meta.url)),
-      trayMenu: fileURLToPath(new URL("./tray-menu.html", import.meta.url)),
     } },
     target: "chrome110",
     minify: "esbuild",

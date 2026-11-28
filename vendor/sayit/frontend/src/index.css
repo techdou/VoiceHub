@@ -93,6 +93,7 @@
 
   body {
     @apply bg-background text-foreground text-base leading-relaxed;
+    /* 与 themes/voicehub.ts 的 fonts.body 保持一致序（Segoe UI Variable 优先）。 */
     font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -107,35 +108,167 @@
   html[lang="en"] body {
     font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, "Microsoft YaHei", sans-serif;
   }
+
+  /* macOS（WKWebView）：系统字体和苹方优先，否则装了 Office 的 Mac 会先命中微软雅黑。
+     只有 WebKit 认 -apple-system-body，Windows 的 WebView2 会跳过整段，选字与原来完全一致。 */
+  @supports (font: -apple-system-body) {
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+    }
+
+    html[lang="en"] body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+  }
 }
 
-/* 自定义滚动条样式 */
+/* 自定义滚动条样式。
+   macOS（<html class="platform-mac">）不用：系统滚动条会跟随「显示滚动条」设置，用触控板时
+   滚动才出现；自定义的细条在 mac 上会一直显示。Windows 不带这个 class，样式与原来一致。 */
 @layer utilities {
 
   /* Webkit 浏览器（Chrome, Safari, Edge） */
-  .custom-scrollbar::-webkit-scrollbar {
+  html:not(.platform-mac) .custom-scrollbar::-webkit-scrollbar {
     width: 6px;
     height: 6px;
   }
 
-  .custom-scrollbar::-webkit-scrollbar-track {
+  html:not(.platform-mac) .custom-scrollbar::-webkit-scrollbar-track {
     background: transparent;
   }
 
-  .custom-scrollbar::-webkit-scrollbar-thumb {
+  html:not(.platform-mac) .custom-scrollbar::-webkit-scrollbar-thumb {
     background: hsl(var(--muted-foreground) / 0.3);
     border-radius: 3px;
   }
 
-  .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  html:not(.platform-mac) .custom-scrollbar::-webkit-scrollbar-thumb:hover {
     background: hsl(var(--muted-foreground) / 0.5);
   }
 
   /* Firefox */
-  .custom-scrollbar {
+  html:not(.platform-mac) .custom-scrollbar {
     scrollbar-width: thin;
     scrollbar-color: hsl(var(--muted-foreground) / 0.3) transparent;
   }
+}
+
+/* 选中底色滑块（useSlidingIndicator.ts）。位置和尺寸由脚本直接写；这里只管"怎么动"。
+   初始透明：脚本量到选中项之前它不该出现在 0,0。margin 清零是给 space-y-* 容器用的 ——
+   那个工具类会给兄弟元素加 margin-top，落在绝对定位的滑块上就是整体下移 4px。 */
+.sliding-indicator {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 0;
+  margin: 0 !important;
+  pointer-events: none;
+  opacity: 0;
+  transition:
+    transform 300ms cubic-bezier(0.32, 0.72, 0, 1),
+    width 300ms cubic-bezier(0.32, 0.72, 0, 1),
+    height 300ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 150ms ease-out;
+}
+
+/* 弹窗进出场（ui/modal.tsx）。进场 200ms：遮罩淡入，面板从 97% 放大、略微上浮到位；
+   出场 140ms 只淡出加一点点缩小，比进场快 —— 关弹窗是用户已经做完决定，不该让他等。
+   出场作用在卸载时留下的复制品上，见 modal.tsx 的 useExitGhost。 */
+@keyframes modal-backdrop-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modal-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes modal-backdrop-out {
+  from {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes modal-panel-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+.modal-backdrop-enter {
+  animation: modal-backdrop-in 160ms ease-out both;
+}
+
+.modal-panel-enter {
+  animation: modal-panel-in 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.modal-backdrop-exit {
+  animation: modal-backdrop-out 140ms ease-in both;
+}
+
+.modal-panel-exit {
+  animation: modal-panel-out 140ms ease-in both;
+}
+
+/* 成功对勾（ui/success-check.tsx）：从短边起笔画出来，同时轻轻弹一下。
+   lucide 的 Check 路径是 "M20 6 9 17l-5-5"，起点在右上，所以用负的 dashoffset 让描线
+   从路径末端（左边短边）往回长 —— 看起来才是手写对勾的笔顺。路径总长约 22.6，取 24。 */
+@keyframes success-check-draw {
+  from {
+    stroke-dashoffset: -24;
+  }
+
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes success-check-pop {
+  0% {
+    transform: scale(0.7);
+  }
+
+  60% {
+    transform: scale(1.12);
+  }
+
+  100% {
+    transform: scale(1);
+  }
+}
+
+.success-check {
+  animation: success-check-pop 320ms cubic-bezier(0.34, 1.4, 0.64, 1) both;
+}
+
+.success-check path,
+.success-check polyline {
+  stroke-dasharray: 24;
+  animation: success-check-draw 280ms cubic-bezier(0.65, 0, 0.35, 1) 40ms both;
 }
 
 /* Surface 单独入场，内容根节点不重挂载，避免整层透明度闪变。 */
@@ -229,6 +362,180 @@
 .overlay-pill-recording-listening .overlay-recording-content {
   opacity: 1;
   clip-path: inset(0);
+}
+
+/* 胶囊换内容时（录音 → 处理中 → 提示），新内容从轻微模糊里浮出来，同时胶囊宽度
+   弹簧过渡（pillMorph.ts）。延迟 50ms 是给宽度先动起来：先看到形状在变，再看到字，
+   读起来是"同一颗胶囊变了样"，而不是"换了一颗"。模糊只有 4px、只在这几十像素里，
+   代价可以忽略。 */
+@keyframes overlay-pill-content-enter {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+    transform: scale(0.96);
+  }
+
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: scale(1);
+  }
+}
+
+.overlay-pill-content-enter {
+  /* 延迟由 pillMorph.ts 按变宽/变窄写进 --pill-content-delay */
+  animation: overlay-pill-content-enter 260ms cubic-bezier(0.16, 1, 0.3, 1) var(--pill-content-delay, 50ms) both;
+  transform-origin: center;
+}
+
+/* 录音 → 处理中：最后一帧波形压平、向左并拢成进度条那根线，然后淡出，真的进度条在同一处
+   接上（Overlay.tsx 把处理中内容的入场延后到 170ms）。波形和进度条都从胶囊左内边距起笔，
+   所以只需横向缩、不需要位移。--collapse-scale = 进度条宽 / 波形行宽，由 Overlay.tsx 算好。 */
+@keyframes overlay-wave-collapse-row {
+  0% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+
+  65% {
+    opacity: 1;
+  }
+
+  100% {
+    transform: scaleX(var(--collapse-scale, 0.5));
+    opacity: 0;
+  }
+}
+
+@keyframes overlay-wave-collapse-bar {
+  from {
+    height: var(--from-h, 3px);
+  }
+
+  to {
+    height: 4px;
+  }
+}
+
+.overlay-wave-collapse {
+  transform-origin: left center;
+  animation: overlay-wave-collapse-row 320ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+.overlay-wave-collapse-bar {
+  animation: overlay-wave-collapse-bar 200ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+/* 处理中进度条。时长是按录音长度**估**的，估短了以前就满格停住，像卡死了。现在分三段：
+   ① 估计时长内走到 86%；② 之后极慢地往 99% 蹭（嵌套的第二层 scaleX，乘起来 0.86 × 1.15）；
+   ③ 同时开始一道流光扫过，告诉用户"还在干活"。两层 scaleX 都以左端为原点，所以直接相乘。 */
+@keyframes overlay-progress-estimate {
+  from {
+    transform: scaleX(0);
+  }
+
+  to {
+    transform: scaleX(0.86);
+  }
+}
+
+@keyframes overlay-progress-creep {
+  from {
+    transform: scaleX(1);
+  }
+
+  to {
+    transform: scaleX(1.15);
+  }
+}
+
+@keyframes overlay-progress-sheen {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(250%);
+  }
+}
+
+.overlay-progress-estimate {
+  transform-origin: left center;
+  animation: overlay-progress-estimate var(--estimate, 3s) cubic-bezier(0.25, 0.6, 0.3, 1) both;
+}
+
+.overlay-progress-creep {
+  transform-origin: left center;
+  animation: overlay-progress-creep 45s cubic-bezier(0.1, 0.6, 0.3, 1) var(--estimate, 3s) both;
+}
+
+.overlay-progress-sheen {
+  width: 40%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+  transform: translateX(-100%);
+  animation: overlay-progress-sheen 1.6s ease-in-out var(--estimate, 3s) infinite;
+}
+
+/* 录音中的提示（声音太小、麦克风静音、最后 10 秒）。以前是 Tailwind 的 animate-pulse：一出现就
+   直接亮在那里，再 50% 透明度来回闪，黑底小胶囊上显得急躁。现在先等胶囊宽度弹开（150ms），
+   从轻微模糊里出来，之后只做幅度更小、更慢的呼吸。 */
+@keyframes overlay-attention-breathe {
+
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.62;
+  }
+}
+
+.overlay-attention {
+  animation:
+    overlay-pill-content-enter 260ms cubic-bezier(0.16, 1, 0.3, 1) 150ms both,
+    overlay-attention-breathe 2.4s ease-in-out 700ms infinite;
+}
+
+.overlay-breathe {
+  animation: overlay-attention-breathe 2.4s ease-in-out infinite;
+}
+
+/* 「AI 整理中」的星芒：每 1.8 秒轻轻闪一下（缩一点、转一点、暗一点）。只动这一枚图标，
+   不给胶囊加发光边或渐变 —— 胶囊颜色归用户的波形主题管。减少动态效果时由全局规则压掉。 */
+@keyframes overlay-ai-sparkle {
+
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+
+  50% {
+    opacity: 0.55;
+    transform: scale(0.8) rotate(18deg);
+  }
+}
+
+.overlay-ai-sparkle {
+  transform-origin: center;
+  animation: overlay-ai-sparkle 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overlay-wave-collapse {
+    display: none;
+  }
+
+  @keyframes overlay-pill-content-enter {
+    from {
+      opacity: 0;
+    }
+
+    to {
+      opacity: 1;
+    }
+  }
 }
 
 /* 流式字幕的文字光标：只改透明度、不缩放不移动，柔和的打字机竖线 */
@@ -364,20 +671,75 @@
   }
 }
 
-/* ── VoiceHub：工作区排版适配 + 字体栈统一（themes/voicehub.ts 同序）── */
+/*
+ * macOS：界面文字（标签、标题、按钮、侧栏）像原生应用一样不能拖选，鼠标停在上面是箭头而不是 I 形光标，
+ * ⌘A 也不会把整页刷成蓝色。只给「内容」开回来：输入框、日志和代码、错误信息、历史记录
+ * （.select-text）、标了 .mac-selectable 的结果区。
+ * 规则都包在 :where() 里（优先级为 0），组件上写的 select-none / select-text / select-all 照样生效。
+ * 只对 <html class="platform-mac"> 生效（lib/macWebview.ts），Windows 不受影响。
+ */
+:where(html.platform-mac) body {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+:where(html.platform-mac) :where(input, textarea, [contenteditable]:not([contenteditable="false"]), pre, code, kbd, samp, .font-mono, .text-destructive, [class*="text-red-"], [role="alert"], .mac-selectable) {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* 可点的控件本身永远不可选（放在上一条后面：两条优先级相同，后写的赢） */
+:where(html.platform-mac) :where(button, [role="button"], [role="tab"], [role="switch"], [role="menuitem"], [role="option"], label, summary) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* macOS 的按钮是箭头光标，小手只用在链接上（Tailwind 的 preflight 给所有按钮设了 pointer）。
+   组件上特意写的其它光标（拖动、帮助、禁用……）保留。 */
+:where(html.platform-mac) :is(button, [role="button"]):not(:disabled, .cursor-grab, .cursor-grabbing, .cursor-move, .cursor-help, .cursor-text, .cursor-wait, .cursor-progress, .cursor-not-allowed, .cursor-col-resize, .cursor-row-resize, .cursor-ew-resize, .cursor-ns-resize) {
+  cursor: default;
+}
+
+/*
+ * 自定义波形的取色面板（react-colorful，CustomWaveEditor.tsx 的 ColorPopover）。
+ * 组件自带的样式是 200px 方块、大圆角、粗白圈手柄；这里改成随面板宽度、和卡片同一套圆角，
+ * 手柄细一圈并带阴影，深色主题下也看得清。
+ */
+.sayit-colorful .react-colorful {
+  width: 100%;
+  height: 148px;
+}
+
+.sayit-colorful .react-colorful__saturation {
+  border-radius: 6px 6px 0 0;
+  border-bottom: 0;
+}
+
+.sayit-colorful .react-colorful__hue {
+  height: 12px;
+  margin-top: 10px;
+  border-radius: 999px;
+}
+
+.sayit-colorful .react-colorful__last-control {
+  border-radius: 999px;
+}
+
+.sayit-colorful .react-colorful__saturation-pointer,
+.sayit-colorful .react-colorful__hue-pointer {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+/* ── VoiceHub：工作区排版适配（themes/voicehub.ts 同序的字体栈见上面 body）── */
 .voicehub-main h1 { font-size: 23px; line-height: 1.4; font-weight: 650; }
 .voicehub-main h2 { font-size: 16px; }
-.voicehub-main [data-surface="section"] > div { padding-left: 0; padding-right: 0; }
-.voicehub-main [data-surface="section"] [data-surface="section"] { border: 0; }
 .voicehub-main button, .voicehub-main input, .voicehub-main select { max-width: 100%; }
 .voicehub-main input:focus-visible, .voicehub-main textarea:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
 @media (max-width: 700px) {
   .voicehub-brand-english, .voicehub-ai-label { display: none; }
-  .voicehub-nav { width: 64px; }
-  .voicehub-nav p, .voicehub-nav a span { display: none; }
-  .voicehub-nav a { justify-content: center; padding: 10px 4px; }
-  .voicehub-nav > div:last-child > div { flex-wrap: wrap; }
   .voicehub-main { padding: 18px 16px; }
   .voicehub-titlebar { min-height: 48px; }
 }
-    /* 与 themes/voicehub.ts 的 fonts.body 保持一致序（Segoe UI Variable 优先）。 */

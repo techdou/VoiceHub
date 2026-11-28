@@ -23,20 +23,61 @@ static PASTE_GENERATION: AtomicU64 = AtomicU64::new(0);
 struct ClipboardRestoreGuard {
     enabled: bool,
     previous_text: Option<String>,
+    /// 插入前剪贴板的全部格式。None = 没拍成（超预算 / 打不开），退回只还原文字。
+    previous_snapshot: Option<ClipboardSnapshot>,
     injected_text: String,
     paste_id: u64,
 }
 
 #[cfg(windows)]
 impl ClipboardRestoreGuard {
-    fn new(enabled: bool, previous_text: Option<String>, injected_text: &str, paste_id: u64) -> Self {
+    fn new(
+        enabled: bool,
+        previous_text: Option<String>,
+        previous_snapshot: Option<ClipboardSnapshot>,
+        injected_text: &str,
+        paste_id: u64,
+    ) -> Self {
         Self {
             enabled,
             previous_text,
+            previous_snapshot,
             injected_text: injected_text.to_owned(),
             paste_id,
         }
     }
+}
+
+/// 插入前剪贴板里的全部内容：每种能按字节复制的格式各一份。
+///
+/// 原来只存文字（CF_UNICODETEXT），用户刚复制的截图、文件、带格式的文本在口述一次之后
+/// 就没了，或者被降级成纯文本。
+#[cfg(windows)]
+#[derive(Default)]
+struct ClipboardSnapshot {
+    formats: Vec<(u32, Vec<u8>)>,
+}
+
+/// 拍快照的预算：超了就放弃，退回只还原文字。
+///
+/// 有些程序是延迟渲染（Excel 复制一大片区域时，读取那一刻才现场生成几十种格式），
+/// 读起来可能很慢，而这一步在插字的关键路径上，不能为了还原剪贴板把插字拖慢。
+#[cfg(windows)]
+const CLIPBOARD_SNAPSHOT_BUDGET_MS: u128 = 150;
+#[cfg(windows)]
+const CLIPBOARD_SNAPSHOT_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// 这些格式的句柄不是 HGLOBAL（位图、调色板、元文件、自绘、私有/GDI 对象区间），不能按字节复制。
+/// 图片靠 CF_DIB / CF_DIBV5 保存，系统会从它们合成 CF_BITMAP。
+#[cfg(windows)]
+fn clipboard_format_is_copyable(format: u32) -> bool {
+    const CF_BITMAP: u32 = 2;
+    const CF_METAFILEPICT: u32 = 3;
+    const CF_PALETTE: u32 = 9;
+    const CF_ENHMETAFILE: u32 = 14;
+    !matches!(format, CF_BITMAP | CF_METAFILEPICT | CF_PALETTE | CF_ENHMETAFILE)
+        && !(0x0080..=0x008F).contains(&format) // CF_OWNERDISPLAY / CF_DSP*
+        && !(0x0200..=0x03FF).contains(&format) // CF_PRIVATEFIRST..CF_GDIOBJLAST
 }
 
 #[cfg(windows)]
@@ -47,6 +88,7 @@ impl Drop for ClipboardRestoreGuard {
         }
 
         let previous_text = self.previous_text.take();
+        let previous_snapshot = self.previous_snapshot.take();
         let injected_text = std::mem::take(&mut self.injected_text);
         let paste_id = self.paste_id;
         let scheduled_at = Instant::now();
@@ -77,14 +119,22 @@ impl Drop for ClipboardRestoreGuard {
                     return;
                 }
 
-                let restored = match &previous_text {
-                    Some(text) => set_clipboard_with_retry(text, 3, 20),
-                    None => native_clear_clipboard(),
+                let (restored, mode, format_count) = match &previous_snapshot {
+                    Some(snapshot) if !snapshot.formats.is_empty() => {
+                        (restore_clipboard_snapshot(snapshot, 3, 20), "all_formats", snapshot.formats.len())
+                    }
+                    Some(_) => (native_clear_clipboard(), "was_empty", 0),
+                    None => match &previous_text {
+                        Some(text) => (set_clipboard_with_retry(text, 3, 20), "text_only", 1),
+                        None => (native_clear_clipboard(), "text_only_empty", 0),
+                    },
                 };
                 crate::commands::system::write_log_line(&format!(
-                    "[RUST] [inject] clipboard restore finished pasteId={} restored={} previousUtf16Len={} elapsedMs={}",
+                    "[RUST] [inject] clipboard restore finished pasteId={} restored={} mode={} formats={} previousUtf16Len={} elapsedMs={}",
                     paste_id,
                     restored,
+                    mode,
+                    format_count,
                     previous_text.as_deref().map(|value| value.encode_utf16().count()).unwrap_or(0),
                     elapsed_ms
                 ));
@@ -118,6 +168,11 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::Foundation::HANDLE;
 
 use crate::context;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{copy_to_clipboard, inject_text, inject_text_to_hwnd};
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct InjectResult {
@@ -181,11 +236,11 @@ pub fn inject_text(text: &str, restore_clipboard: bool) -> InjectResult {
     inject_text_to_hwnd(text, target_hwnd, focus_hwnd, restore_clipboard)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn inject_text_to_hwnd(_text: &str, _target: isize, _focus: isize, _restore_clipboard: bool) -> InjectResult {
     InjectResult { ok: false, strategy: None, reason: Some("not_windows".to_string()), detail: None, uncertain: false }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn inject_text(_text: &str, _restore_clipboard: bool) -> InjectResult {
     InjectResult { ok: false, strategy: None, reason: Some("not_windows".to_string()), detail: None, uncertain: false }
 }
@@ -217,6 +272,9 @@ pub enum EditableGate {
     ProcessAllowlist,
     /// 四层判据全部落空
     NoSignal,
+    /// macOS：辅助功能没给出否定信号（拿不到焦点元素，或焦点不是按钮/菜单这类控件），乐观放行
+    #[cfg(target_os = "macos")]
+    AxOptimistic,
 }
 
 impl EditableGate {
@@ -239,6 +297,8 @@ impl EditableGate {
             Self::ChromiumOptimistic => "chromium_optimistic",
             Self::ProcessAllowlist => "process_allowlist",
             Self::NoSignal => "no_signal",
+            #[cfg(target_os = "macos")]
+            Self::AxOptimistic => "ax_optimistic",
         }
     }
 }
@@ -250,12 +310,26 @@ impl EditableGate {
 /// 不删掉它是因为测试确实要断言"最终结论是可编辑"这一面 —— 见下面注释说的漂移风险。
 #[cfg(test)]
 pub fn is_likely_editable_pub(ctx: &context::AppContext) -> bool {
-    editability_gate(ctx).is_editable()
+    windows_editability_gate(ctx).is_editable()
 }
 
 /// 判据只有这一份实现。别再复制一份出来只为了拿一个 bool 结论 —— 两份判据迟早漂移，
 /// 而漂移的症状是「改了一处，另一条路径照旧」。需要 bool 就 `.is_editable()`。
 pub fn editability_gate(ctx: &context::AppContext) -> EditableGate {
+    #[cfg(target_os = "macos")]
+    {
+        macos::editability_gate(ctx)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        windows_editability_gate(ctx)
+    }
+}
+
+/// Windows 的四层判据（caret / 原生控件类名 / UIA / 进程名白名单）。
+/// 纯逻辑、不调系统 API，所以在 mac 上也编译，单测照样跑。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn windows_editability_gate(ctx: &context::AppContext) -> EditableGate {
     let fc = ctx.focus_class.to_lowercase();
     let wc = ctx.window_class.to_lowercase();
     let proc = ctx.process_name.to_lowercase();
@@ -425,6 +499,11 @@ unsafe fn do_inject(target: HWND, focus: HWND, text: &str, restore_clipboard: bo
     } else {
         None
     };
+    let previous_clipboard_snapshot = if restore_clipboard {
+        snapshot_clipboard(paste_id)
+    } else {
+        None
+    };
 
     // Step 1: Write text to clipboard
     let clipboard_ok = set_clipboard_with_retry(text, 5, 30);
@@ -467,6 +546,7 @@ unsafe fn do_inject(target: HWND, focus: HWND, text: &str, restore_clipboard: bo
     let _clipboard_restore_guard = ClipboardRestoreGuard::new(
         restore_clipboard,
         previous_clipboard_text,
+        previous_clipboard_snapshot,
         text,
         paste_id,
     );
@@ -1107,16 +1187,19 @@ unsafe fn token_elevated(process: *mut std::ffi::c_void) -> Option<bool> {
 }
 
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn fmt_opt(value: Option<usize>) -> String {
     value.map_or_else(|| "?".to_string(), |v| v.to_string())
 }
 
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn fmt_sel(sel: Option<(usize, usize)>) -> String {
     sel.map_or_else(|| "?".to_string(), |(start, end)| format!("{}-{}", start, end))
 }
 
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn fmt_bool_opt(value: Option<bool>) -> &'static str {
     match value {
         Some(true) => "true",
@@ -1417,11 +1500,116 @@ unsafe fn mark_clipboard_history_excluded() {
     // 该格式只要存在即生效，值内容不限，这里同样写 0。
     let exclude: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing\0".encode_utf16().collect();
     write_dword_format(&exclude, 0);
+
+    // "Clipboard Viewer Ignore" → 给第三方剪贴板管理器看的，KeePass 2.x 用的也是它。
+    // 上面三个是微软的约定，Ditto 的正式版（截至 3.25.113，2025-09）一个都不认，只认这个。
+    // 它的源码 2025-12 才补上微软那两个，2026-01 又挂到一个可关的选项后面；而这个格式
+    // 一直是无条件跳过（ClipboardViewer.cpp 的 GetIgnoreClipboardChange）。所以别以为
+    // 有了上面三个就可以删掉它。只要存在就生效，值不限。KeePass 早年默认不开它，是因为
+    // 配 .NET/OLE 剪贴板接口时会让 Office 剪贴板扩展崩溃；我们走原生 SetClipboardData，
+    // 不是那条路。（issue #84）
+    let viewer_ignore: Vec<u16> = "Clipboard Viewer Ignore\0".encode_utf16().collect();
+    write_dword_format(&viewer_ignore, 0);
 }
 
 #[cfg(windows)]
 pub unsafe fn set_clipboard_with_retry_pub(text: &str, max_retries: u32, retry_delay_ms: u64) -> bool {
     set_clipboard_with_retry(text, max_retries, retry_delay_ms)
+}
+
+/// 给剪贴板拍快照。超预算、打不开时返回 None（调用方退回只还原文字）；剪贴板为空时返回空快照。
+#[cfg(windows)]
+unsafe fn snapshot_clipboard(paste_id: u64) -> Option<ClipboardSnapshot> {
+    use windows::Win32::System::DataExchange::EnumClipboardFormats;
+    use windows::Win32::System::Memory::GlobalSize;
+
+    let started = Instant::now();
+    if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
+        return None;
+    }
+    let result = (|| -> Result<ClipboardSnapshot, &'static str> {
+        let mut snapshot = ClipboardSnapshot::default();
+        let mut total = 0usize;
+        let mut format = 0u32;
+        loop {
+            format = EnumClipboardFormats(format);
+            if format == 0 {
+                break;
+            }
+            if started.elapsed().as_millis() > CLIPBOARD_SNAPSHOT_BUDGET_MS {
+                return Err("over_time_budget");
+            }
+            if !clipboard_format_is_copyable(format) {
+                continue;
+            }
+            let Ok(handle) = GetClipboardData(format) else { continue };
+            let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+            let size = GlobalSize(hmem);
+            if size == 0 {
+                continue;
+            }
+            total += size;
+            if total > CLIPBOARD_SNAPSHOT_MAX_BYTES {
+                return Err("over_size_budget");
+            }
+            let locked = GlobalLock(hmem);
+            if locked.is_null() {
+                continue;
+            }
+            let bytes = std::slice::from_raw_parts(locked as *const u8, size).to_vec();
+            let _ = GlobalUnlock(hmem);
+            snapshot.formats.push((format, bytes));
+        }
+        Ok(snapshot)
+    })();
+    let _ = CloseClipboard();
+    match result {
+        Ok(snapshot) => Some(snapshot),
+        Err(reason) => {
+            crate::commands::system::write_log_line(&format!(
+                "[RUST] [inject] clipboard snapshot skipped pasteId={} reason={} elapsedMs={}; restoring text only",
+                paste_id,
+                reason,
+                started.elapsed().as_millis()
+            ));
+            None
+        }
+    }
+}
+
+/// 把快照整份写回剪贴板。剪贴板被别的程序占着时按 retry 重试。
+#[cfg(windows)]
+unsafe fn restore_clipboard_snapshot(snapshot: &ClipboardSnapshot, max_retries: u32, retry_delay_ms: u64) -> bool {
+    use windows::Win32::Foundation::GlobalFree;
+    for attempt in 0..=max_retries {
+        if OpenClipboard(HWND(std::ptr::null_mut())).is_ok() {
+            let _ = EmptyClipboard();
+            let mut written = 0usize;
+            for (format, bytes) in &snapshot.formats {
+                let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { continue };
+                let locked = GlobalLock(hmem);
+                if locked.is_null() {
+                    let _ = GlobalFree(hmem);
+                    continue;
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked as *mut u8, bytes.len());
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(*format, HANDLE(hmem.0 as *mut _)).is_ok() {
+                    written += 1;
+                } else {
+                    let _ = GlobalFree(hmem);
+                }
+            }
+            // 还原的是用户自己复制的内容，它进剪贴板历史那一次已经记过了，别再记一条。
+            mark_clipboard_history_excluded();
+            let _ = CloseClipboard();
+            return written > 0;
+        }
+        if attempt < max_retries {
+            std::thread::sleep(std::time::Duration::from_millis(retry_delay_ms));
+        }
+    }
+    false
 }
 
 /// 清空剪贴板（还原场景：插入前剪贴板本来就没有文本内容）。
@@ -1464,11 +1652,27 @@ unsafe fn native_get_clipboard_text() -> Option<String> {
     result
 }
 
+#[cfg(all(test, windows))]
+mod clipboard_format_tests {
+    use super::clipboard_format_is_copyable;
+
+    #[test]
+    fn byte_copyable_formats_are_kept_and_gdi_handles_skipped() {
+        // 文字、DIB 图片、文件列表、注册格式（HTML / PNG 之类）都保留
+        for keep in [1u32, 7, 8, 13, 15, 16, 17, 0xC000, 0xC1A3] {
+            assert!(clipboard_format_is_copyable(keep), "{keep:#x}");
+        }
+        for skip in [2u32, 3, 9, 14, 0x80, 0x82, 0x8E, 0x200, 0x2FF, 0x300, 0x3FF] {
+            assert!(!clipboard_format_is_copyable(skip), "{skip:#x}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        describe_editability, editability_gate, is_likely_editable_pub, normalize_for_edit,
-        selection_len_matches, EditableGate,
+        describe_editability, is_likely_editable_pub, normalize_for_edit, selection_len_matches,
+        windows_editability_gate as editability_gate, EditableGate,
     };
     use crate::context::AppContext;
 

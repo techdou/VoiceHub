@@ -22,7 +22,9 @@ pub fn remote_voice_ack(bridge: State<'_, Arc<Bridge>>, id: u64) -> bool {
 }
 #[tauri::command]
 pub fn remote_voice_reject(bridge: State<'_, Arc<Bridge>>, id: u64) {
-    bridge.remote_voice.lock().unwrap_or_else(|e| e.into_inner()).release(id);
+    // 不只是丢缓冲：内嵌引擎放弃会话时（取消、出错、启动被拒），宿主这一侧的「录音中」
+    // 状态要一起收掉，否则要等下一包音频触发断连复位——那条路会重置 HID 状态并补发 ptt-up。
+    bridge.abandon_remote_voice(id);
 }
 
 #[tauri::command]

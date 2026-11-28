@@ -1,6 +1,6 @@
 {
   "productName": "SayIt",
-  "version": "0.2.2",
+  "version": "0.2.5",
   "identifier": "com.sayit.app",
   "build": {
     "frontendDist": "../dist",
@@ -10,6 +10,7 @@
   },
   "app": {
     "withGlobalTauri": false,
+    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "main",
@@ -25,7 +26,9 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self' blob: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost https: http: wss: ws:; object-src 'none'; base-uri 'self'; frame-src 'none'",
+      "devCsp": null,
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "bundle": {
@@ -35,8 +38,7 @@
       "msi"
     ],
     "resources": {
-      "resources/*": "resources/",
-      "transcribe-libs/*": "./"
+      "resources/*": "resources/"
     },
     "icon": [
       "icons/icon.ico",

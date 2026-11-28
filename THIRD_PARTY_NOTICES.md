@@ -5,7 +5,7 @@ AGPL-3.0，组合应用的分发须遵守 AGPL-3.0。
 
 ## SayIt 运行时
 
-- crosswk/SayIt 0.1.9，提交 fcb0cc2e9bd62143c861a685fc2fc82226f83c92。
+- crosswk/SayIt 0.2.5，提交 4fdeae971e6daea7c693607e04460988680579e4。
 - 版权所有：Liu Qianglong 与 SayIt 贡献者。
 - 运行时源码保存在 `vendor/sayit/`，许可证见 `vendor/sayit/LICENSE`，修改说明见
   `vendor/sayit/UPSTREAM.md`。包含语音工作台、识别服务、模型管理、润色、历史与备份。
@@ -35,6 +35,8 @@ AGPL-3.0，组合应用的分发须遵守 AGPL-3.0。
 - [wasapi crate](https://crates.io/crates/wasapi)（MPL-2.0 / 部分 LGPL）
 - [windows crate](https://crates.io/crates/windows)（MIT/Apache-2.0）
 - Vue 3 / Vite / Vitest（MIT）
+- 内嵌语音工作区前端：React 18、React Router、react-colorful（MIT），lucide-react（ISC），
+  Tailwind CSS 及 tailwind-merge、clsx（MIT），class-variance-authority、fast-diff（Apache-2.0）
 - VB-CABLE 为 VB-Audio 的第三方免费软件，不随本项目分发。
 
 ## 硬件

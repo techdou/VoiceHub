@@ -7,7 +7,12 @@
  * Prompt 相关配置（内容较长，单独存放）：
  *   - 内置润色模式 → src/services/store.ts 的 BUILTIN_PRESETS
  *   - 应用 Prompt 规则 → src/services/personalization/defaults.ts 的 BUILTIN_APP_RULES
+ *
+ * macOS 上个别默认值不同，见文件末尾的 MAC_DEFAULT_OVERRIDES。
  */
+
+import { IS_MAC } from '@/lib/platform'
+import { DEFAULT_CUSTOM_WAVE } from '@/lib/overlayWaveColors'
 
 export const DEFAULTS: Record<string, unknown> = {
 
@@ -26,8 +31,9 @@ export const DEFAULTS: Record<string, unknown> = {
   // （详见 lib/shortcutKeys.ts 的 PTT_FORBIDDEN_CODES）。这里曾经是 'ShiftRight'，
   // 于是每台新装的机器开箱就绑在那个键上。右 Ctrl 位置相近、没有辅助功能陷阱，
   // 也不和免提的默认键（右 Alt）撞。
-  // ⚠️ 改这里要同步 Rust：src-tauri/src/storage/mod.rs 的种子默认值、main.rs 的兜底、
-  // keyboard/mod.rs 的 PttKeyConfig::fallback()。
+  // ⚠️ 改这里要同步 Rust：src-tauri/src/defaults.rs 和 storage/mod.rs 的种子。
+  // defaults.rs 里有读本文件的对账测试，漏改 cargo test 会红。
+  // 对账测试按「key: '值',」逐行解析，这几行保持单行字面量。
   shortcutPTT: 'ControlRight',
   shortcutHandsFree: 'AltRight', // 免提模式。默认右 Alt 单键。也支持组合键格式如 'Control+Shift+S'
   // AI 整理总开关。留空 = 不注册，避免升级时意外占用用户已有的全局组合键。
@@ -49,6 +55,7 @@ export const DEFAULTS: Record<string, unknown> = {
   aiMinDurationSec: 0,
   // 读取光标附近文字/选区并交给 AI，用于上下文续写与语音编辑。涉及正文读取，默认关闭。
   contextAwareWritingEnabled: false,
+  contextSelectionAiProfileId: '', // 空字符串 = 选区编辑沿用当前 AI；否则引用已保存的 AI 服务
   aiPromptAppend: '', // 全局附加 prompt
   'ai.builtinPromptLanguage': 'zh-CN', // 内置 Prompt 内容语言；与界面语言相互独立
 
@@ -124,7 +131,10 @@ export const DEFAULTS: Record<string, unknown> = {
   'server.language': 'auto',
 
   // ── 悬浮窗 ──
-  overlayWaveTheme: 'black-rainbow', // 可选: 'black-rainbow' | 'black-blue' | 'black-white'
+  overlayWaveTheme: 'black-rainbow', // 可选: 'black-rainbow' | 'black-blue' | 'black-white' | 'custom'
+  // 波形主题选 'custom' 时用的配色：{ mode: 'solid' | 'gradient', from: '#rrggbb', to: '#rrggbb' }。
+  // 太暗的颜色在黑底胶囊上会被自动调亮，见 lib/overlayWaveColors.ts。
+  overlayWaveCustom: DEFAULT_CUSTOM_WAVE,
   overlayShowDuration: true, // 是否显示录音时长。可选: true | false
   overlayWidth: 'short', // 可选: 'short' | 'medium' | 'long'
 
@@ -155,9 +165,9 @@ export const DEFAULTS: Record<string, unknown> = {
   // ── WebDAV 备份 ──
   // 备份包一定含配置，历史与录音可选。两个都默认 false：录音库能有几个 GB，而网盘
   // （尤其坚果云免费版）有月流量额度，默认打开等于替用户做了一个很贵的决定。
-  // ⚠️ Rust 侧 commands/webdav.rs 里也有一份默认值（setting_bool 的 unwrap_or(false)
-  // 与 DEFAULT_KEEP_COUNT），改这里要一起改 —— 两份不一致时界面显示的和实际上传的
-  // 就不是一回事了。
+  // ⚠️ Rust 侧在 src-tauri/src/defaults.rs 有一份（includeHistory / includeAudio / keepCount），
+  // 改这里要一起改 —— 两份不一致时界面显示的和实际上传的就不是一回事了。那边有读本文件的
+  // 对账测试，漏改 cargo test 会红。
   'webdav.enabled': false, // 自动定期备份。可选: true | false
   'webdav.url': '', // 目录地址，只接受 https（Basic 认证等于明文发密码）
   'webdav.username': '',
@@ -191,10 +201,22 @@ export const DEFAULTS: Record<string, unknown> = {
 }
 
 /**
+ * macOS 上覆盖的默认值。MacBook 内置键盘没有右 Ctrl，所以按住说话改成右 ⌥、免提改成右 ⌘。
+ * ⚠ 同样要和 Rust 对账（defaults.rs 的宏），对账测试逐行解析，保持单行字面量。
+ */
+export const MAC_DEFAULT_OVERRIDES: Record<string, unknown> = {
+  shortcutPTT: 'AltRight',
+  shortcutHandsFree: 'MetaRight',
+}
+
+/**
  * 获取指定 key 的默认值。
  * 如果 key 不在 DEFAULTS 中，返回提供的 fallback。
  */
 export function getDefault<T>(key: string, fallback?: T): T {
+  if (IS_MAC && key in MAC_DEFAULT_OVERRIDES) {
+    return MAC_DEFAULT_OVERRIDES[key] as T
+  }
   if (key in DEFAULTS) {
     return DEFAULTS[key] as T
   }

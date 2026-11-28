@@ -182,11 +182,8 @@ impl WindowState {
     }
 
     /// webview 里 1 个 CSS px 相当于几个显示器逻辑 px。
-    ///
-    /// 对外公开是给托盘菜单窗口用的：它是同一个 WebView2 环境、同一个 origin，OS 文本
-    /// 缩放和页面缩放都是共享的，所以没必要让它再单独测一遍（它也没有 render ack 通道）。
     pub fn css_zoom(&self) -> f64 {
-        *self.overlay_css_zoom.lock().unwrap()
+        *self.overlay_css_zoom.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 记录渲染端上报的 devicePixelRatio，换算成 css_zoom 缓存起来。
@@ -209,7 +206,7 @@ impl WindowState {
         let zoom = (dpr / monitor_scale).clamp(OVERLAY_CSS_ZOOM_MIN, OVERLAY_CSS_ZOOM_MAX);
 
         let previous = {
-            let mut cached = self.overlay_css_zoom.lock().unwrap();
+            let mut cached = self.overlay_css_zoom.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // 0.01 的死区：dpr 与 scale 都是浮点，每次 present 都上报，末位抖动不该触发
             // 重设几何（重设会带来一帧的位置/尺寸跳动，见 apply_payload_layout 的注释）。
             if (zoom - *cached).abs() < 0.01 {
@@ -233,15 +230,15 @@ impl WindowState {
     /// 数百毫秒。预热只把 renderer 准备好，不显示窗口；真正 present 时仍会重新捕获
     /// 当前前台显示器、应用最终布局并置顶。
     pub fn prewarm_overlay(&self, app: &AppHandle) {
-        let _lifecycle_guard = self.overlay_lifecycle.lock().unwrap();
+        let _lifecycle_guard = self.overlay_lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.active_show_id.load(Ordering::SeqCst) != 0
             || app.get_webview_window("overlay").is_some()
         {
             return;
         }
 
-        let layout = self.overlay_layout.lock().unwrap().clone();
-        let base_width = *self.overlay_base_width.lock().unwrap();
+        let layout = self.overlay_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        let base_width = *self.overlay_base_width.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         write_log_line("[overlay-health] idle prewarm begin");
         self.create_overlay(app, layout, base_width, false);
     }
@@ -250,7 +247,7 @@ impl WindowState {
     pub fn present_overlay(&self, app: &AppHandle, data: Value) -> u64 {
         self.apply_payload_layout(&data);
         self.capture_overlay_monitor();
-        *self.latest_overlay_payload.lock().unwrap() = Some(data);
+        *self.latest_overlay_payload.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(data);
 
         let show_id = SHOW_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
         self.active_show_id.store(show_id, Ordering::SeqCst);
@@ -279,7 +276,7 @@ impl WindowState {
 
     /// 兼容旧调用点；新代码应使用 present_overlay，将显示和状态更新合成一次操作。
     pub fn show_overlay(&self, app: &AppHandle) -> u64 {
-        let data = self.latest_overlay_payload.lock().unwrap().clone()
+        let data = self.latest_overlay_payload.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
             // 最近一次状态可能是 hide 时写进去的 blank（它专门用来清掉残留帧，
             // 见 hide_overlay）。照它重放会显示一个空窗口，所以当没有状态处理。
             .filter(|payload| payload.get("state").and_then(Value::as_str) != Some("blank"))
@@ -289,12 +286,12 @@ impl WindowState {
 
     pub fn hide_overlay(&self, app: &AppHandle) {
         self.active_show_id.store(0, Ordering::SeqCst);
-        *self.overlay_monitor.lock().unwrap() = None;
+        *self.overlay_monitor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         // 下次显示需要重新应用几何。
-        *self.last_applied_layout.lock().unwrap() = None;
+        *self.last_applied_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 
         let prev_layout = {
-            let mut layout = self.overlay_layout.lock().unwrap();
+            let mut layout = self.overlay_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let previous = layout.clone();
             *layout = OverlayLayout::Base;
             previous
@@ -318,7 +315,7 @@ impl WindowState {
             // 刻意不用 render-ack 把 hide 卡住（虽然那样更精确）：ack 走双层 rAF，
             // 一旦某次没回来，窗口就永远留在屏幕上 —— 那比闪一下旧内容糟得多。
             // 固定延迟的失败模式只是"这次没来得及画完，退回原来的表现"，不会更坏。
-            *self.latest_overlay_payload.lock().unwrap() = Some(json!({ "state": "blank" }));
+            *self.latest_overlay_payload.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(json!({ "state": "blank" }));
             self.emit_latest(app, false);
             write_log_line(&format!(
                 "[overlay-health] blank before hide prev_layout={:?} delay_ms={}",
@@ -330,12 +327,12 @@ impl WindowState {
 
     pub fn update_overlay_state(&self, app: &AppHandle, data: &Value) {
         self.apply_payload_layout(data);
-        *self.latest_overlay_payload.lock().unwrap() = Some(data.clone());
+        *self.latest_overlay_payload.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(data.clone());
 
         if let Some(overlay) = app.get_webview_window("overlay") {
-            let layout = self.overlay_layout.lock().unwrap().clone();
+            let layout = self.overlay_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
             // 仅在布局真正变化时才重设原生窗口几何，避免每帧 set_position/set_size 抖动。
-            let previous = self.last_applied_layout.lock().unwrap().clone();
+            let previous = self.last_applied_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
             let changed = previous.as_ref() != Some(&layout);
             if changed {
                 // 录音期间唯一会改窗口几何的地方，必须留痕：这条路径以前一行日志都不写，
@@ -409,7 +406,7 @@ impl WindowState {
         // 先学缩放：这一轮的窗口已经按旧 css_zoom 建好了，学到新值就地重设几何，让**当前**
         // 这次显示也能被纠正，而不是只让下一次受益（用户按一次热键只看到这一次）。
         if self.note_css_zoom(app, data.get("devicePixelRatio").and_then(Value::as_f64)) {
-            let layout = self.overlay_layout.lock().unwrap().clone();
+            let layout = self.overlay_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
             if let Some(overlay) = app.get_webview_window("overlay") {
                 self.apply_native_layout(app, &overlay, &layout);
             }
@@ -567,8 +564,14 @@ impl WindowState {
 
     /// 悬浮窗正显示时，把它重新顶到 topmost 带最上层。供前台窗口切换钩子调用，
     /// 让用户切到/打开别的置顶程序时，悬浮窗立即回到最上面。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn overlay_visible(&self) -> bool {
+        self.active_show_id.load(Ordering::SeqCst) != 0
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn reassert_overlay_topmost_if_visible(&self, app: &AppHandle) {
-        if self.active_show_id.load(Ordering::SeqCst) == 0 {
+        if !self.overlay_visible() {
             return;
         }
         reassert_overlay_topmost(app);
@@ -587,13 +590,13 @@ impl WindowState {
                 value.source, value.left, value.top, value.right, value.bottom,
             ));
         }
-        *self.overlay_monitor.lock().unwrap() = monitor;
+        *self.overlay_monitor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = monitor;
     }
 
     fn apply_payload_layout(&self, data: &Value) {
         if let Some(width) = data.get("baseWidth").and_then(Value::as_f64) {
             if (160.0..=600.0).contains(&width) {
-                *self.overlay_base_width.lock().unwrap() = width;
+                *self.overlay_base_width.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = width;
             }
         }
 
@@ -628,7 +631,7 @@ impl WindowState {
             OverlayLayout::Base
         };
 
-        let mut current_layout = self.overlay_layout.lock().unwrap();
+        let mut current_layout = self.overlay_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let stable_visible_phase = matches!(
             state,
             Some("listening") | Some("thinking") | Some("toast") | Some("error")
@@ -659,7 +662,7 @@ impl WindowState {
     }
 
     fn latest_state_name(&self) -> String {
-        self.latest_overlay_payload.lock().unwrap().as_ref()
+        self.latest_overlay_payload.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref()
             .and_then(|payload| payload.get("state"))
             .and_then(Value::as_str)
             .unwrap_or("unknown")
@@ -667,7 +670,7 @@ impl WindowState {
     }
 
     fn payload_for_emit(&self, probe: bool) -> Option<Value> {
-        let mut payload = self.latest_overlay_payload.lock().unwrap().clone()?;
+        let mut payload = self.latest_overlay_payload.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()?;
         let show_id = self.active_show_id.load(Ordering::SeqCst);
         let generation = self.active_generation.load(Ordering::SeqCst);
         let object = payload.as_object_mut()?;
@@ -693,9 +696,9 @@ impl WindowState {
     fn ensure_visible(&self, app: &AppHandle, show_id: u64) -> bool {
         // WebviewWindowBuilder 的 label 注册与 Manager 句柄可见性不是原子操作。
         // 多个 present 并发时若都看到 handle=MISSING，会争抢同一 "overlay" label。
-        let _lifecycle_guard = self.overlay_lifecycle.lock().unwrap();
-        let layout = self.overlay_layout.lock().unwrap().clone();
-        let base_width = *self.overlay_base_width.lock().unwrap();
+        let _lifecycle_guard = self.overlay_lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let layout = self.overlay_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        let base_width = *self.overlay_base_width.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let Some(overlay) = app.get_webview_window("overlay") else {
             write_log_line(&format!(
@@ -707,8 +710,13 @@ impl WindowState {
         };
 
         let position_error = self.apply_native_layout(app, &overlay, &layout);
-        let show_error = overlay.show().err().map(|error| format!("{:?}", error));
+        let show_error = show_overlay_window(&overlay).err();
+        #[cfg(not(target_os = "macos"))]
         let top_error = overlay.set_always_on_top(true).err().map(|error| format!("{:?}", error));
+        // macOS 不调 set_always_on_top：tao 会把层级异步改回 NSFloatingWindowLevel（实测层级 5），
+        // 和下面 reassert 的主线程回调谁先执行没有保证；层级统一由 reassert 设成 NSStatusWindowLevel。
+        #[cfg(target_os = "macos")]
+        let top_error: Option<String> = None;
         // set_always_on_top(true) 在状态未变时可能是 no-op，这里再用原生 SetWindowPos 强制
         // 把窗口顶到 topmost 带最上层，确保即使下方已有别的置顶窗口也能压过它。
         reassert_overlay_topmost(app);
@@ -736,10 +744,29 @@ impl WindowState {
         layout: &OverlayLayout,
     ) -> Option<String> {
         // 记录本次应用的布局，供 update_overlay_state 判重、跳过无谓的窗口重设。
-        *self.last_applied_layout.lock().unwrap() = Some(layout.clone());
-        let base_width = *self.overlay_base_width.lock().unwrap();
+        *self.last_applied_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(layout.clone());
+        let base_width = *self.overlay_base_width.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let css_zoom = self.css_zoom();
-        let target_monitor = self.overlay_monitor.lock().unwrap().clone();
+        let target_monitor = self.overlay_monitor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+
+        // macOS：各显示器缩放可以不同，物理像素不能跨屏比较，全程按逻辑坐标算。
+        #[cfg(target_os = "macos")]
+        {
+            let bounds = macos_overlay_bounds(app, target_monitor.as_ref(), layout, base_width, css_zoom);
+            let position_error = overlay.set_position(tauri::Position::Logical(
+                tauri::LogicalPosition::new(bounds.0, bounds.1),
+            )).err();
+            let size_error = overlay.set_size(tauri::Size::Logical(
+                tauri::LogicalSize::new(bounds.2, bounds.3),
+            )).err();
+            // 不调 set_always_on_top：它会把层级改回 NSFloatingWindowLevel，层级交给 reassert_overlay_topmost
+            return match (position_error, size_error) {
+                (None, None) => None,
+                (position, size) => Some(format!("position={:?} size={:?}", position, size)),
+            };
+        }
+
+        #[cfg(not(target_os = "macos"))]
         if let Some(bounds) = target_monitor
             .as_ref()
             .and_then(|value| calc_monitor_overlay_bounds(app, value, layout, base_width, css_zoom))
@@ -758,23 +785,26 @@ impl WindowState {
             };
         }
 
-        let bounds = calc_overlay_bounds(app, layout, base_width, css_zoom);
-        let position_error = overlay.set_position(tauri::Position::Logical(
-            tauri::LogicalPosition::new(bounds.0, bounds.1),
-        )).err();
-        let size_error = overlay.set_size(tauri::Size::Logical(
-            tauri::LogicalSize::new(bounds.2, bounds.3),
-        )).err();
-        let _ = overlay.set_always_on_top(true);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let bounds = calc_overlay_bounds(app, layout, base_width, css_zoom);
+            let position_error = overlay.set_position(tauri::Position::Logical(
+                tauri::LogicalPosition::new(bounds.0, bounds.1),
+            )).err();
+            let size_error = overlay.set_size(tauri::Size::Logical(
+                tauri::LogicalSize::new(bounds.2, bounds.3),
+            )).err();
+            let _ = overlay.set_always_on_top(true);
 
-        match (position_error, size_error) {
-            (None, None) => None,
-            (position, size) => Some(format!("position={:?} size={:?}", position, size)),
+            match (position_error, size_error) {
+                (None, None) => None,
+                (position, size) => Some(format!("position={:?} size={:?}", position, size)),
+            }
         }
     }
 
     fn recover_overlay(&self, app: &AppHandle, show_id: u64) {
-        let _lifecycle_guard = self.overlay_lifecycle.lock().unwrap();
+        let _lifecycle_guard = self.overlay_lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // 等锁期间可能已经 hide 或开始了下一次显示，必须重新校验。
         if !self.is_active(show_id, 0) {
             return;
@@ -816,8 +846,8 @@ impl WindowState {
             return;
         }
 
-        let layout = self.overlay_layout.lock().unwrap().clone();
-        let base_width = *self.overlay_base_width.lock().unwrap();
+        let layout = self.overlay_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        let base_width = *self.overlay_base_width.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.create_overlay(app, layout, base_width, true);
     }
 
@@ -855,8 +885,11 @@ impl WindowState {
             Ok(overlay) => {
                 let position_error = self.apply_native_layout(app, &overlay, &layout);
                 set_overlay_interactivity(&overlay, layout.is_interactive());
+                // macOS：一建出来就设好悬浮层属性（层级、跨桌面空间、失活不隐藏）
+                #[cfg(target_os = "macos")]
+                reassert_overlay_topmost(app);
                 let show_error = if show_immediately {
-                    overlay.show().err().map(|error| format!("{:?}", error))
+                    show_overlay_window(&overlay).err()
                 } else {
                     None
                 };
@@ -925,8 +958,146 @@ fn reassert_overlay_topmost(app: &AppHandle) {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS：重设悬浮层属性（`set_always_on_top` 会把层级改回普通置顶），并在可见时
+/// 不激活地放到最前。NSWindow 的方法只能在主线程调用。
+#[cfg(target_os = "macos")]
+fn reassert_overlay_topmost(app: &AppHandle) {
+    let Some(overlay) = app.get_webview_window("overlay") else { return; };
+    let window = overlay.clone();
+    let _ = overlay.run_on_main_thread(move || {
+        if let Ok(ns_window) = window.ns_window() {
+            unsafe {
+                crate::platform::macos::appkit::configure_overlay_window(ns_window);
+                if crate::platform::macos::appkit::window_is_visible(ns_window) {
+                    crate::platform::macos::appkit::order_front_regardless(ns_window);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn reassert_overlay_topmost(_app: &AppHandle) {}
+
+/// 显示悬浮窗且不抢焦点。
+///
+/// Windows：`show()` + 后面的 SetWindowPos(SWP_NOACTIVATE)（见 reassert_overlay_topmost）。
+/// macOS：`show()` 会走 makeKeyAndOrderFront 把它设成 key window，这里改用
+/// `orderFrontRegardless`，不改变键盘焦点。
+fn show_overlay_window(overlay: &tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let window = overlay.clone();
+        overlay
+            .run_on_main_thread(move || {
+                if let Ok(ns_window) = window.ns_window() {
+                    unsafe {
+                        crate::platform::macos::appkit::configure_overlay_window(ns_window);
+                        crate::platform::macos::appkit::order_front_regardless(ns_window);
+                    }
+                }
+            })
+            .map_err(|error| format!("{:?}", error))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        overlay.show().map_err(|error| format!("{:?}", error))
+    }
+}
+
+/// 主窗网页进程崩溃后的自动重载次数记录（时间戳，毫秒）。
+#[cfg_attr(not(windows), allow(dead_code))]
+static MAIN_RENDERER_RELOADS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAIN_RENDERER_RELOAD_WINDOW_MS: i64 = 5 * 60 * 1000;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAIN_RENDERER_RELOAD_MAX: usize = 3;
+
+/// 这次崩溃还能不能自动重载：5 分钟内最多 3 次，超过就停手，避免反复崩溃时无限重载。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn main_renderer_reload_allowed(now_ms: i64) -> bool {
+    let mut history = MAIN_RENDERER_RELOADS.lock().unwrap_or_else(|p| p.into_inner());
+    reload_allowed_in_window(&mut history, now_ms, MAIN_RENDERER_RELOAD_WINDOW_MS, MAIN_RENDERER_RELOAD_MAX)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reload_allowed_in_window(history: &mut Vec<i64>, now_ms: i64, window_ms: i64, max: usize) -> bool {
+    history.retain(|t| now_ms - *t < window_ms);
+    if history.len() >= max {
+        return false;
+    }
+    history.push(now_ms);
+    true
+}
+
+/// 主窗藏到托盘时告诉 WebView2「内存可以少用」，再显示时恢复。
+///
+/// 主窗藏着的时间远多于开着的时间（常驻托盘 + 开机自启），而它的渲染进程是 SayIt 内存的大头。
+/// 只是内存目标，不停 JS：录音、WebSocket 都跑在这个进程里，必须照常工作（所以不用 TrySuspend）。
+/// 运行时太旧（没有 ICoreWebView2_19）就什么也不做。
+pub fn set_main_window_memory_low(window: &tauri::WebviewWindow, low: bool) {
+    #[cfg(windows)]
+    {
+        let _ = window.with_webview(move |webview| {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+            };
+            use windows_core::Interface;
+            unsafe {
+                let Ok(core) = webview.controller().CoreWebView2() else { return };
+                let Ok(core19) = core.cast::<ICoreWebView2_19>() else { return };
+                let level = if low {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                if let Err(e) = core19.SetMemoryUsageTargetLevel(level) {
+                    log::warn!("[memory] SetMemoryUsageTargetLevel failed: {e:?}");
+                } else {
+                    log::info!("[memory] main window memory target {}", if low { "low" } else { "normal" });
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (window, low);
+}
+
+/// macOS：主窗口藏起来时把 Dock 图标也收起（只留菜单栏图标，像常驻工具一样），
+/// 主窗口显示时再放回来。Windows 上什么都不做（任务栏按钮跟着窗口走）。
+pub fn set_dock_icon_visible(app: &AppHandle, visible: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let policy = if visible {
+            tauri::ActivationPolicy::Regular
+        } else {
+            tauri::ActivationPolicy::Accessory
+        };
+        let _ = app.set_activation_policy(policy);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, visible);
+}
+
+/// 显示主窗的统一入口：恢复内存目标、show、解除最小化、抢焦点。
+/// 只 show 不 unminimize 会让以最小化状态诞生的窗口停在屏幕外（pitfalls #11）。
+pub fn show_main_window(window: &tauri::WebviewWindow) {
+    set_dock_icon_visible(window.app_handle(), true);
+    set_main_window_memory_low(window, false);
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+/// 主窗藏到托盘的统一入口。
+pub fn hide_main_window(window: &tauri::Window) {
+    let _ = window.hide();
+    set_dock_icon_visible(window.app_handle(), false);
+    if let Some(webview_window) = window.app_handle().get_webview_window(window.label()) {
+        set_main_window_memory_low(&webview_window, true);
+    }
+}
 
 /// 悬浮窗显示期间，周期性地把它重新顶到最上层，兜住「显示后才出现/重申置顶的窗口」。
 /// 只在本次 show_id 仍是当前显示时运行；一旦切到下一次显示或隐藏（active_show_id 变化）即退出。
@@ -1159,6 +1330,23 @@ fn set_overlay_interactivity(overlay: &tauri::WebviewWindow, interactive: bool) 
 }
 
 #[cfg(test)]
+mod reload_limit_tests {
+    use super::reload_allowed_in_window;
+
+    #[test]
+    fn at_most_three_reloads_in_five_minutes() {
+        let mut h = Vec::new();
+        let w = 5 * 60 * 1000;
+        assert!(reload_allowed_in_window(&mut h, 0, w, 3));
+        assert!(reload_allowed_in_window(&mut h, 1_000, w, 3));
+        assert!(reload_allowed_in_window(&mut h, 2_000, w, 3));
+        assert!(!reload_allowed_in_window(&mut h, 3_000, w, 3));
+        // 最早那次滑出窗口之后又能重载
+        assert!(reload_allowed_in_window(&mut h, w + 1, w, 3));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         classify_overlay_failure, overlay_bounds_in_work_area, OverlayLayout, WindowState,
@@ -1241,7 +1429,9 @@ mod tests {
             // 加上恢复提示 126 —— 旧窗口 150 只能装 134，余量 4px。断言写松了，
             // 于是这条自检在真实最坏情况下照样全绿。
             ("failure", OverlayLayout::Failure, OVERLAY_ROOT_PADDING_BOTTOM + 146.0),
-            ("result", OverlayLayout::Result, OVERLAY_ROOT_PADDING_BOTTOM + 56.0 + 360.0),
+            // 划词讲解结果卡（VoiceHub）：py-4(32) + 标题与提示两行 36 + mt-3(12) + 边框 2 ≈ 82，
+            //              阅读正文至少留 360（长结果在卡内滚动）。
+            ("result", OverlayLayout::Result, OVERLAY_ROOT_PADDING_BOTTOM + 82.0 + 360.0),
             ("streaming", OverlayLayout::Streaming, required_css_height() + 8.0 + 110.0),
             (
                 "streaming_mic_hint",
@@ -1299,6 +1489,28 @@ mod tests {
         assert!(y as i64 + height as i64 <= 1318, "bottom={}", y as i64 + height as i64);
     }
 
+    /// macOS：按整屏矩形找可用区域；Tauri 物理像素取整带来的半个点误差也要能对上。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_visible_area_is_matched_by_screen_frame() {
+        use crate::platform::macos::appkit::ScreenArea;
+        let areas = [
+            // 主屏：顶上 25 点菜单栏，底下 70 点程序坞
+            ScreenArea { frame: (0.0, 0.0, 1440.0, 900.0), visible: (0.0, 25.0, 1440.0, 805.0) },
+            // 右侧外接屏，比主屏高出 180 点
+            ScreenArea { frame: (1440.0, -180.0, 1920.0, 1080.0), visible: (1440.0, -155.0, 1920.0, 1055.0) },
+        ];
+        assert_eq!(
+            super::visible_area_for_frame((0.0, 0.0, 1440.0, 900.0), &areas),
+            Some((0.0, 25.0, 1440.0, 805.0)),
+        );
+        assert_eq!(
+            super::visible_area_for_frame((1440.5, -180.0, 1920.0, 1079.5), &areas),
+            Some((1440.0, -155.0, 1920.0, 1055.0)),
+        );
+        assert_eq!(super::visible_area_for_frame((0.0, 0.0, 1280.0, 800.0), &areas), None);
+    }
+
     /// 依次喂入 payload，返回每一步之后的布局。只驱动 apply_payload_layout，
     /// 不碰窗口，所以不需要 AppHandle。
     fn layouts_after(payloads: &[serde_json::Value]) -> Vec<OverlayLayout> {
@@ -1307,7 +1519,7 @@ mod tests {
             .iter()
             .map(|payload| {
                 state.apply_payload_layout(payload);
-                state.overlay_layout.lock().unwrap().clone()
+                state.overlay_layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
             })
             .collect()
     }
@@ -1331,6 +1543,7 @@ mod tests {
             OverlayLayout::BaseWithMicHint,
             OverlayLayout::Fallback,
             OverlayLayout::Failure,
+            OverlayLayout::Result,
             OverlayLayout::Streaming,
             OverlayLayout::StreamingWithMicHint,
         ] {
@@ -1538,7 +1751,104 @@ fn overlay_bounds_in_work_area(
     (x as i32, y as i32, width as u32, height as u32)
 }
 
+/// macOS：在前台窗口所在显示器（取不到就用主显示器）的工作区底部居中放置，全程逻辑坐标。
+///
+/// `target` 是 context::capture_foreground_monitor 给的前台窗口矩形（逻辑点）。
+/// Tauri 的显示器位置/尺寸是「逻辑点 × 该屏缩放」，各自除以自己的缩放就回到统一的逻辑坐标系。
+#[cfg(target_os = "macos")]
+fn macos_overlay_bounds(
+    app: &AppHandle,
+    target: Option<&MonitorBounds>,
+    layout: &OverlayLayout,
+    base_width: f64,
+    css_zoom: f64,
+) -> (f64, f64, f64, f64) {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let logical_rect = |monitor: &tauri::Monitor| {
+        let scale = monitor.scale_factor().max(0.1);
+        let position = monitor.position();
+        let size = monitor.size();
+        (
+            position.x as f64 / scale,
+            position.y as f64 / scale,
+            size.width as f64 / scale,
+            size.height as f64 / scale,
+        )
+    };
+    let by_target = target.and_then(|t| {
+        let cx = (t.left as f64 + t.right as f64) / 2.0;
+        let cy = (t.top as f64 + t.bottom as f64) / 2.0;
+        monitors.iter().find(|monitor| {
+            let (x, y, w, h) = logical_rect(monitor);
+            cx >= x && cx < x + w && cy >= y && cy < y + h
+        })
+    });
+    let primary = app.primary_monitor().ok().flatten();
+    let Some(monitor) = by_target.or(primary.as_ref()) else {
+        return calc_overlay_bounds(app, layout, base_width, css_zoom);
+    };
+    let scale = monitor.scale_factor().max(0.1);
+    let work = macos_work_area(monitor);
+    let left = work.position.x as f64 / scale;
+    let top = work.position.y as f64 / scale;
+    let right = left + work.size.width as f64 / scale;
+    let bottom = top + work.size.height as f64 / scale;
+    let (x, y, width, height) = overlay_bounds_in_work_area(
+        (left.round() as i64, top.round() as i64, right.round() as i64, bottom.round() as i64),
+        1.0,
+        layout.dimensions(base_width),
+        css_zoom,
+    );
+    (x as f64, y as f64, width as f64, height as f64)
+}
+
+/// macOS：显示器工作区（去掉菜单栏和程序坞），单位与 Tauri 相同（逻辑点 × 该屏缩放）。
+///
+/// 不直接用 `Monitor::work_area()`：Tauri 在 macOS 上只按程序坞修正了 x，y 仍取整屏顶边，
+/// 高度却已扣掉菜单栏和程序坞，整块工作区因此上移了一个菜单栏的高度。这里按
+/// NSScreen.visibleFrame 重算；对不上 NSScreen 时退回 Tauri 的值。
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_work_area(monitor: &tauri::Monitor) -> tauri::PhysicalRect<i32, u32> {
+    let scale = monitor.scale_factor().max(0.1);
+    let position = monitor.position();
+    let size = monitor.size();
+    let frame = (
+        position.x as f64 / scale,
+        position.y as f64 / scale,
+        size.width as f64 / scale,
+        size.height as f64 / scale,
+    );
+    let areas = crate::platform::macos::appkit::screen_areas();
+    match visible_area_for_frame(frame, &areas) {
+        Some((x, y, width, height)) => tauri::PhysicalRect {
+            position: tauri::PhysicalPosition::new((x * scale).round() as i32, (y * scale).round() as i32),
+            size: tauri::PhysicalSize::new(
+                (width * scale).round().max(1.0) as u32,
+                (height * scale).round().max(1.0) as u32,
+            ),
+        },
+        None => *monitor.work_area(),
+    }
+}
+
+/// 按整屏矩形找到对应显示器的可用区域。容差 2 个逻辑点，吸收 Tauri 物理像素取整带来的误差。
+#[cfg(target_os = "macos")]
+fn visible_area_for_frame(
+    frame: (f64, f64, f64, f64),
+    areas: &[crate::platform::macos::appkit::ScreenArea],
+) -> Option<(f64, f64, f64, f64)> {
+    const TOLERANCE: f64 = 2.0;
+    let close = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| {
+        (a.0 - b.0).abs() <= TOLERANCE
+            && (a.1 - b.1).abs() <= TOLERANCE
+            && (a.2 - b.2).abs() <= TOLERANCE
+            && (a.3 - b.3).abs() <= TOLERANCE
+    };
+    areas.iter().find(|area| close(area.frame, frame)).map(|area| area.visible)
+}
+
 /// 在录音开始时的前台窗口所在显示器底部居中放置。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn calc_monitor_overlay_bounds(
     app: &AppHandle,
     target: &MonitorBounds,

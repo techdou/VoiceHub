@@ -12,8 +12,9 @@
   "app": {
     "windows": [
       {
-        "title": "声枢 VoiceHub",
         "label": "main",
+        "create": false,
+        "title": "声枢 VoiceHub",
         "width": 1180,
         "height": 800,
         "decorations": false,

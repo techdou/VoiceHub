@@ -222,7 +222,7 @@ export async function loadAsrProfiles(): Promise<AsrProfileState> {
   if (topUp.added.length > 0) {
     profiles = topUp.profiles
     needsWrite = true
-    // 先记账再落盘：这一步失败也只会下次重来，不会造成"补过了却没记"的空档
+    // 先记账再落盘：这一步失败也只会导致下次重来，不会造成"补过了却没记"的空档
     await setSetting(ASR_AUTO_CREATED_KEY, [...alreadyAuto, ...topUp.added])
   }
 

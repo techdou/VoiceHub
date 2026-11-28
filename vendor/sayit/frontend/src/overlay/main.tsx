@@ -3,6 +3,11 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import Overlay from './Overlay'
 import '../index.css'
+import { IS_MAC } from '../lib/platform'
+import { installMacWebviewBehavior } from '../lib/macWebview'
+
+// mac：悬浮窗上的提示文字不可选、右键不弹「重新载入」；兜底卡片里的识别结果仍可选中、右键拷贝
+if (IS_MAC) installMacWebviewBehavior()
 
 // Transparent background for overlay window
 const style = document.createElement('style')
@@ -10,9 +15,6 @@ style.textContent = 'html, body, #root { background: transparent !important; }'
 document.head.appendChild(style)
 
 void startWebviewKeyboardFallback()
-
-// VoiceHub：上游的 overlay-ping 健康检查监听已随 dead-listeners-removed 移除——
-// 我们 vendor 的 native 侧没有发射端，留着只是死监听。
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

@@ -13,6 +13,17 @@ import { ComboShortcutInput, type ShortcutValidate } from './ShortcutInputs'
 import { displayAccelerator } from './utils'
 import { useT } from '@/i18n/useT'
 import { promptPresetDisplayName } from '@/i18n/displayNames'
+import { IS_MAC } from '@/lib/platform'
+import type { TranslationKey } from '@/i18n'
+import { InfoTip } from '@/components/ui/info-tip'
+
+/** 内置润色模式的一句话说明（按 id）。用户改过内置提示词也还是这个模式，说明不变。 */
+const BUILTIN_PRESET_DESC: Record<string, TranslationKey> = {
+  intent: 'promptPreset.builtinDesc.intent',
+  faithful: 'promptPreset.builtinDesc.faithful',
+  zh2en: 'promptPreset.builtinDesc.zh2en',
+  casual: 'promptPreset.builtinDesc.casual',
+}
 
 export default function PromptPresetSection({
   presets,
@@ -98,8 +109,10 @@ export default function PromptPresetSection({
       <CardContent className="p-6">
         <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 grow basis-[18rem]">
-            <h2 className="text-lg font-semibold">{t('promptPreset.title')}</h2>
-            <p className="text-xs text-muted-foreground">{t('promptPreset.desc')}</p>
+            <div className="flex items-center gap-1.5">
+              <h2 className="text-lg font-semibold">{t('promptPreset.title')}</h2>
+              <InfoTip content={t('promptPreset.desc')} label={t('promptPreset.title')} />
+            </div>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Segmented
@@ -184,7 +197,7 @@ export default function PromptPresetSection({
                 onChange={onEditingShortcutChange}
                 validate={validateShortcut}
                 label={t('promptPreset.shortcut')}
-                description={t('promptPreset.shortcutHint')}
+                description={t(IS_MAC ? 'promptPreset.shortcutHintMac' : 'promptPreset.shortcutHint')}
                 comboOnly
               />
             </div>
@@ -234,7 +247,10 @@ export default function PromptPresetSection({
           {presets.map((preset) => {
             const customPresets = presets.filter((item) => !item.builtin)
             const customIndex = customPresets.findIndex((item) => item.id === preset.id)
-            const canMove = !preset.builtin && customPresets.length > 1
+            // 只有自定义模式能拖，但一旦出现拖拽柄，内置行也要留出同宽的位置，
+            // 否则自定义行的单选圈和名字会比内置行整体右移一截，上下对不齐。
+            const sortEnabled = customPresets.length > 1
+            const canMove = !preset.builtin && sortEnabled
             const presetName = promptPresetDisplayName(preset)
             return (
               <div
@@ -248,11 +264,16 @@ export default function PromptPresetSection({
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-3">
+                    {/* -ml-1 抵掉手柄自带的 p-1，让图标左缘贴住卡片内边距，柄列不至于太宽 */}
                     {canMove && (
                       <DragHandle
+                        className="-ml-1"
                         {...presetSortable.handleProps(customIndex, t('promptPreset.drag', { name: presetName }))}
                         onClick={(event) => event.stopPropagation()}
                       />
+                    )}
+                    {!canMove && sortEnabled && (
+                      <div aria-hidden className="-ml-1 box-content h-3.5 w-3.5 shrink-0 p-1" />
                     )}
                     <div
                       className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2 ${activePresetId === preset.id ? 'border-primary' : 'border-muted-foreground/40'
@@ -280,7 +301,11 @@ export default function PromptPresetSection({
                           </span>
                         )}
                       </div>
-                      <p className="truncate text-xs text-muted-foreground">{preset.systemPrompt.slice(0, 60)}...</p>
+                      {/* 原来显示提示词原文的前 60 个字（「你是语音文本精炼助手。输入是 ASR……」），
+                          看不出几个模式的区别。内置模式改成一句说明；自建模式没有说明，只显示名字。 */}
+                      {BUILTIN_PRESET_DESC[preset.id] && (
+                        <p className="truncate text-xs text-muted-foreground">{t(BUILTIN_PRESET_DESC[preset.id])}</p>
+                      )}
                     </div>
                   </div>
 

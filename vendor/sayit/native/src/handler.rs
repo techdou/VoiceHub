@@ -41,14 +41,13 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
             commands::system::open_folder,
             // Tray
             commands::tray::set_tray_ai_enabled,
-            commands::tray::get_tray_ai_enabled,
-            commands::tray::toggle_tray_ai_enabled,
-            commands::tray::show_main_from_tray,
-            commands::tray::hide_tray_menu,
-            commands::tray::quit_from_tray,
+            commands::tray::refresh_native_menus,
             // Audio
             commands::audio::save_audio_file,
             commands::audio::save_pcm_as_wav,
+            commands::audio::save_pcm_as_wav_raw,
+            commands::audio::read_audio_file_bytes,
+            commands::audio::save_recording_to_downloads,
             commands::audio::read_audio_file,
             commands::audio::audio_file_exists,
             commands::audio::delete_audio_file,
@@ -56,6 +55,11 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
             commands::audio_mute::mute_system_output,
             commands::audio_mute::restore_system_output,
             commands::audio_mute::get_mic_mute_state,
+            commands::audio_mute::list_capture_endpoints,
+            // Permissions（macOS 的辅助功能 / 麦克风授权状态与引导）
+            commands::permissions::get_platform_permissions,
+            commands::permissions::request_accessibility_permission,
+            commands::permissions::open_privacy_settings,
             // Shortcuts
             commands::shortcuts::shortcuts_changed,
             commands::shortcuts::test_shortcut,
@@ -86,6 +90,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
             commands::diagnostics::collect_settings,
             commands::diagnostics::get_diagnostics_preview,
             commands::diagnostics::create_diagnostics_zip,
+            commands::diagnostics::create_diagnostics_zip_raw,
+            commands::diagnostics::read_diagnostics_zip_bytes,
             commands::diagnostics::read_diagnostics_zip,
             commands::diagnostics::copy_diagnostics_zip,
             commands::diagnostics::read_log_file,
@@ -93,6 +99,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
             // Providers (cloud ASR / AI)
             providers::registry::cloud_polish,
             providers::registry::cloud_transcribe,
+            providers::registry::cloud_transcribe_raw,
             providers::registry::test_ai_connection,
             providers::registry::test_asr_connection,
             // 「这家 ASR 拿热词做什么」的唯一权威来源。前端不再自己维护一份清单 ——
@@ -127,7 +134,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
             providers::asr_gemini_live::gemini_live_finish,
             providers::asr_gemini_live::gemini_live_close,
             // Models (local model management)
-            // Custom GGUF model（VoiceHub 自有扩展：注册/读取自定义模型路径）。
+            // Custom GGUF model (VoiceHub-owned: register/read custom model paths).
             models::custom::custom_model_path,
             models::custom::register_custom_model,
             models::registry::list_available_models,
@@ -139,6 +146,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
             models::registry::get_models_dir,
             models::registry::set_models_dir,
             models::local_asr::local_transcribe,
+            models::local_asr::local_transcribe_raw,
             models::local_asr::preload_local_model,
             models::local_asr::unload_local_model,
             models::local_asr::set_local_model_idle_unload,

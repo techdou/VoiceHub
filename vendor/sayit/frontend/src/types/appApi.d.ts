@@ -69,6 +69,8 @@ export interface ClientRuntimeInfo {
   hostname: string
   clientVersion: string
   platform: string
+  /** CPU 架构（x86_64 / aarch64），更新通道按它选安装包 */
+  arch?: string
   osVersion: string
   localIp: string
   systemLocale: string
@@ -185,7 +187,6 @@ export interface AppAPI {
   readAudioFile: (filePath: string) => Promise<string | null>
   deleteAudioFile: (filePath: string) => Promise<boolean>
   onOverlayState: (cb: (data: unknown) => void) => void
-  onActiveAppContext: (cb: (data: ActiveAppContext | null) => void) => () => void
   onPTTDown: (cb: (data?: unknown) => void) => void
   onPTTUp: (cb: (data?: unknown) => void) => void
   onPTTTimeoutWarning: (cb: (data?: unknown) => void) => void

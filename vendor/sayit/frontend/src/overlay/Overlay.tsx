@@ -1,11 +1,25 @@
 import * as bridge from '../services/bridge'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { AlertCircle, Copy, Check, MicVocal, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { AlertCircle, Copy, MicVocal, Sparkles, X } from 'lucide-react'
+import { SuccessCheck } from '@/components/ui/success-check'
 import { isLocale, setLocale } from '@/i18n'
 import { useT } from '@/i18n/useT'
 import { addRuntimeEvent } from '../services/debugLog'
 import { formatRecordingTimer } from '../services/recorder/types'
 import { MarkdownResult } from './markdown'
+import { IS_MAC } from '@/lib/platform'
+import {
+  buildWavePalette,
+  DEFAULT_CUSTOM_WAVE,
+  getWaveThinkingColor,
+  getWaveTimerColor,
+  normalizeCustomWave,
+  normalizeWaveTheme,
+  sameCustomWave,
+  type CustomWaveColors,
+  type OverlayWaveTheme,
+} from '@/lib/overlayWaveColors'
+import { prefersReducedMotion, usePillMorph } from './pillMorph'
 
 /**
  * `blank` 什么都不渲染，只在**隐藏窗口之前**用一下。
@@ -32,13 +46,12 @@ type OverlayState =
 /** 失败卡上那句恢复提示：只有确实存下来了才敢说"可以重新识别"。 */
 type FailureRecovery = 'unknown' | 'history' | 'none'
 type RecordingVisualPhase = 'preparing' | 'listening'
-type OverlayWaveTheme = 'black-white' | 'black-blue' | 'black-rainbow'
-
 interface OverlayPayload {
   state?: OverlayState
   bars?: number[]
   elapsedSec?: number
   theme?: OverlayWaveTheme
+  customWave?: CustomWaveColors
   showDuration?: boolean
   barCount?: number
   fallbackText?: string
@@ -52,6 +65,8 @@ interface OverlayPayload {
   cardToken?: number
   /** thinking 的变体：'late' = 已超时、仍在宽限期里等迟到结果。 */
   thinkingNote?: 'late'
+  /** thinking 时这次会走 AI 整理：文字换成「AI 整理中」并带星芒图标。 */
+  thinkingAi?: boolean
   errorMessage?: string
   warning?: string
   /** warning 的严重级别：warn=琥珀（声音小/未检测到），error=红色高警（麦克风已被静音） */
@@ -73,43 +88,6 @@ interface OverlayPayload {
 const DEFAULT_BAR_COUNT = 24
 const IDLE_BARS = Array(DEFAULT_BAR_COUNT).fill(3)
 
-function normalizeTheme(theme: unknown): OverlayWaveTheme {
-  if (theme === 'black-white' || theme === 'black-blue' || theme === 'black-rainbow') {
-    return theme
-  }
-  return 'black-blue'
-}
-
-function getListeningBarColor(index: number, total: number, theme: OverlayWaveTheme): string {
-  const safeTotal = Math.max(1, total - 1)
-  const t = index / safeTotal
-
-  if (theme === 'black-white') {
-    return '#f1f5f9'
-  }
-
-  if (theme === 'black-rainbow') {
-    const hue = 140 - Math.round(t * 110)
-    const lightness = 64 - Math.round(Math.abs(t - 0.5) * 12)
-    return `hsl(${hue} 95% ${lightness}%)`
-  }
-
-  const hue = 190 + Math.round(t * 30)
-  const lightness = 62 - Math.round(Math.abs(t - 0.5) * 14)
-  return `hsl(${hue} 90% ${lightness}%)`
-}
-
-function getTimerColor(theme: OverlayWaveTheme): string {
-  if (theme === 'black-white') return '#e5e7eb'
-  if (theme === 'black-rainbow') return '#fef08a'
-  return '#bae6fd'
-}
-
-function getThinkingColor(theme: OverlayWaveTheme): string {
-  if (theme === 'black-white') return '#e2e8f0'
-  if (theme === 'black-rainbow') return '#facc15'
-  return '#38bdf8'
-}
 
 export default function Overlay() {
   const t = useT()
@@ -122,6 +100,7 @@ export default function Overlay() {
   const [bars, setBars] = useState<number[]>(IDLE_BARS)
   const [elapsedSec, setElapsedSec] = useState(0)
   const [theme, setTheme] = useState<OverlayWaveTheme>('black-blue')
+  const [customWave, setCustomWave] = useState<CustomWaveColors>(DEFAULT_CUSTOM_WAVE)
   const [showDuration, setShowDuration] = useState(true)
   const [barCount, setBarCount] = useState(DEFAULT_BAR_COUNT)
   const [presentationId, setPresentationId] = useState(0)
@@ -133,6 +112,7 @@ export default function Overlay() {
   const [cardToken, setCardToken] = useState(0)
   const [fallbackReason, setFallbackReason] = useState('')
   const [thinkingNote, setThinkingNote] = useState<'late' | null>(null)
+  const [thinkingAi, setThinkingAi] = useState(false)
   const [copyError, setCopyError] = useState(false)
   const [errorMessage, setErrorMessage] = useState('')
   const [toastText, setToastText] = useState('')
@@ -146,6 +126,7 @@ export default function Overlay() {
   const [micSourceMode, setMicSourceMode] = useState<'auto' | 'fixed' | null>(null)
   const [micSourceLabel, setMicSourceLabel] = useState('')
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const pillRef = useRef<HTMLDivElement | null>(null)
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   /**
    * 给 Ctrl+C 用的当前卡片快照。
@@ -247,8 +228,10 @@ export default function Overlay() {
         if (payload.state === 'thinking') {
           setThinkingDuration(calculateThinkingDuration(nextElapsedSec))
           setThinkingNote(payload.thinkingNote ?? null)
+          setThinkingAi(payload.thinkingAi === true)
         } else {
           setThinkingNote(null)
+          setThinkingAi(false)
         }
         if (payload.state !== 'failure') {
           // 离开失败态就把恢复结论清回 unknown，否则下一张卡片会先闪一下上一次的
@@ -266,7 +249,13 @@ export default function Overlay() {
         setElapsedSec(payload.elapsedSec)
       }
       if (typeof payload.showDuration === 'boolean') setShowDuration(payload.showDuration)
-      if (payload.theme) setTheme(normalizeTheme(payload.theme))
+      if (payload.theme) setTheme(normalizeWaveTheme(payload.theme, 'black-blue'))
+      if (payload.customWave) {
+        // 每帧 payload 都会带一个新对象；内容没变就保留旧引用，否则下面按配色 memo 的
+        // 调色板每帧都得重算一遍。
+        const next = normalizeCustomWave(payload.customWave)
+        setCustomWave((prev) => (sameCustomWave(prev, next) ? prev : next))
+      }
       if (typeof payload.barCount === 'number' && payload.barCount > 0) setBarCount(payload.barCount)
       if (typeof payload.fallbackText === 'string') setFallbackText(payload.fallbackText)
       if (typeof payload.resultMarkdown === 'string') setResultMarkdown(payload.resultMarkdown)
@@ -378,8 +367,9 @@ export default function Overlay() {
 
   // 让只跑一次的 card-hotkey 监听能看到最新的卡片内容与代次。
   const copyHandlerRef = useRef<(source: 'button' | 'hotkey') => void>(() => { })
-  copyHandlerRef.current = (source) => { void handleCopyFallback(source) }
-  cardRef.current = { presentationId, state, text: fallbackText, token: cardToken }
+  copyHandlerRef.current = (source) => { void (state === 'result' ? handleCopyResult(source) : handleCopyFallback(source)) }
+  // 阅读卡（result）的文本在 resultMarkdown 里；cardRef.text 要按当前状态取，Ctrl+C 才复制得到。
+  cardRef.current = { presentationId, state, text: state === 'result' ? resultMarkdown : fallbackText, token: cardToken }
 
   useEffect(() => {
     // Ctrl+C 只能从原生钩子来：悬浮窗不抢焦点，按键始终发给用户原来的程序，
@@ -390,7 +380,7 @@ export default function Overlay() {
       // 代次校验必须在这个入口就做：上一张卡片的按键事件迟到时，只要新卡也是
       // fallback，不校验就会把**新卡的内容**复制出去。handleCopyFallback 里的
       // presentationId 只保护"复制开始之后"，补不上这一刀。
-      if (card.state !== 'fallback' || !card.text || token !== card.token || token === 0) {
+      if ((card.state !== 'fallback' && card.state !== 'result') || !card.text || token !== card.token || token === 0) {
         addRuntimeEvent('info', 'overlay', 'Ignored a card hotkey that does not match the current card', {
           action,
           eventToken: token,
@@ -405,6 +395,27 @@ export default function Overlay() {
   }, [])
 
   const recordingPhase = state === 'waiting' || state === 'listening'
+  // 胶囊"换了一种内容"的标识。waiting/listening 共用一个：录音中的逐帧刷新不算换内容，
+  // 两者之间的展开另有 clip-path 负责。提示类把文案也算进去，连着两条不同的提示同样要变形。
+  // 录音中出现/撤掉警告、进入倒计时都会让波形让出条数（见下面的 barBudget），宽度跟着变，
+  // 所以它们算进宽度的 key；但录音内容本身不重挂，contentKey 仍是同一个。
+  // 「处理中」→「仍在等待结果」同理：宽度要弹，内容不能重挂（进度条会从零重来）。
+  const pillContentKey = recordingPhase ? 'recording' : state === 'thinking' ? 'thinking' : null
+  const pillMorphKey = recordingPhase
+    ? `recording:${warningTone}:${warning}:${formatRecordingTimer(elapsedSec).countdown ? 1 : 0}`
+    : state === 'thinking'
+      ? `thinking:${thinkingNote ?? ''}:${thinkingAi ? 'ai' : ''}`
+      : state === 'toast'
+        ? `toast:${toastTone}:${toastText}`
+        : state === 'error'
+          ? `error:${errorMessage}`
+          : state
+  const { animateContent: animatePillContent, enteredFrom: pillEnteredFrom } = usePillMorph(
+    pillRef,
+    pillMorphKey,
+    presentationId,
+    pillContentKey ?? pillMorphKey,
+  )
   const visuallyListening = state === 'listening' && recordingVisualPhase === 'listening'
   const showStreamingBubble = visuallyListening && (streamingOn || streamingText.trim().length > 0)
   const hasStreamingText = streamingText.trim().length > 0
@@ -437,10 +448,37 @@ export default function Overlay() {
     ? normalizedBars
     : normalizedBars.slice(0, barBudget)
 
+  // 录音时每秒重渲染约 30 次，配色只在主题/条数变化时才变，没必要每帧重算（自定义色要做 OKLCH 换算）。
+  const palette = useMemo(
+    () => buildWavePalette(normalizedBars.length, theme, customWave),
+    [normalizedBars.length, theme, customWave],
+  )
+  const themeTimerColor = useMemo(() => getWaveTimerColor(theme, customWave), [theme, customWave])
+  const thinkingColor = useMemo(() => getWaveThinkingColor(theme, customWave), [theme, customWave])
   const timerColor = inCountdown
     ? (urgent ? '#fb923c' : '#fbbf24')
-    : getTimerColor(theme)
-  const thinkingColor = getThinkingColor(theme)
+    : themeTimerColor
+
+  // 「波形收成进度条」要用录音结束前的最后一帧波形。离开录音的那一刻 bars 已经被清成 3，
+  // 所以只能在录音中逐帧记下来；静音高警时画的是红字不是波形，那就没有可收的东西。
+  const waveSnapshotRef = useRef<{ heights: number[]; colors: string[] } | null>(null)
+  if (visuallyListening) {
+    waveSnapshotRef.current = warning && warningTone === 'error'
+      ? null
+      : { heights: visibleBars, colors: palette }
+  } else if (state === 'waiting') {
+    // 新一次录音开始就清掉。否则按一下就松（还没画出波形）时，收进进度条的会是上一次的波形。
+    waveSnapshotRef.current = null
+  }
+  const waveSnapshot = waveSnapshotRef.current
+  // 减少动态效果时不收：全局规则会把动画压成 0.01ms，但处理中内容的 170ms 延迟还在，
+  // 等于白白让文字晚出来。
+  const showWaveCollapse = state === 'thinking' && pillEnteredFrom === 'recording' && waveSnapshot !== null
+    && waveSnapshot.heights.length > 0 && !prefersReducedMotion()
+  // 进度条宽 48px（w-12）。波形行宽 = 条宽 2.5px × n + 间距 2px × (n - 1)。
+  const waveCollapseScale = waveSnapshot && waveSnapshot.heights.length > 0
+    ? 48 / (waveSnapshot.heights.length * 2.5 + (waveSnapshot.heights.length - 1) * 2)
+    : 1
 
   const handleCopyFallback = async (source: 'button' | 'hotkey' = 'button') => {
     if (!fallbackText) return
@@ -505,15 +543,36 @@ export default function Overlay() {
 
   const handleDismissCard = () => { dismissCard('user_closed') }
 
-  // 划词讲解结果卡（VoiceHub）：复制 Markdown 全文；关闭走统一 dismissCard 生命周期。
-  const handleCopyResult = async () => {
+  // 划词讲解结果卡（VoiceHub）：复制 Markdown 全文。与 fallback 卡的差别只有一条——
+  // 复制后**不收起**：fallback 卡复制完就该去粘贴了，阅读卡复制时用户多半还在读。
+  // 其余照搬：以开始复制时的 presentationId 挡住被新一次录音顶替的旧回调；失败时保留卡片。
+  const handleCopyResult = async (source: 'button' | 'hotkey' = 'button') => {
     if (!resultMarkdown) return
+    const cardAtStart = presentationId
+
     try {
       await bridge.copyText(resultMarkdown)
+      if (cardAtStart !== cardRef.current.presentationId) {
+        addRuntimeEvent('info', 'overlay', 'Ignored a copy result from a superseded card', {
+          cardAtStart,
+          currentCard: cardRef.current.presentationId,
+        })
+        return
+      }
       setCopied(true)
-      addRuntimeEvent('info', 'overlay', 'Result card copied', { textLen: resultMarkdown.length })
+      setCopyError(false)
+      addRuntimeEvent('info', 'overlay', 'Result card copied', {
+        textLen: resultMarkdown.length,
+        source,
+      })
     } catch (error) {
-      addRuntimeEvent('error', 'overlay', 'Result card copy failed', { error: String(error) })
+      addRuntimeEvent('error', 'overlay', 'Result card copy failed', {
+        error: String(error),
+        source,
+      })
+      if (cardAtStart !== cardRef.current.presentationId) return
+      setCopied(false)
+      setCopyError(true)
     }
   }
 
@@ -526,6 +585,9 @@ export default function Overlay() {
           它的整个用途就是让"隐藏前留在合成器里的那一帧"是空的。
           ⚠️ 别顺手给它补个占位元素，那就白做了。 */}
       {state === 'blank' ? null : state === 'result' ? (
+        /* 划词讲解结果卡（VoiceHub）：目标不可编辑时，选区编辑的结果不走粘贴，
+         * 在这张卡里按 Markdown 阅读。可滚动、带复制/关闭，不自动隐藏（阅读场景要驻留）。
+         * 尺寸与 window/mod.rs 的 OVERLAY_RESULT_WIDTH / _HEIGHT 是一对。 */
         <div
           data-overlay-content
           className="pointer-events-auto flex h-full w-full max-w-[520px] flex-col rounded-xl border px-4 py-4"
@@ -538,21 +600,22 @@ export default function Overlay() {
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
               <span className="block text-xs font-medium tracking-[0.16em]" style={{ color: 'var(--overlay-text-muted)' }}>{t('overlay.resultTitle')}</span>
-              <span className="block text-xs" style={{ color: 'var(--overlay-text-dim)' }}>
-                {t('overlay.resultHint')}
+              <span className="block text-xs" style={{ color: copyError ? '#fca5a5' : 'var(--overlay-text-dim)' }}>
+                {copyError ? t('overlay.copyFailedHint') : t('overlay.resultHint')}
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
-                onClick={handleCopyResult}
-                title={copied ? t('overlay.copied') : t('overlay.copyText')}
+                onClick={() => { void handleCopyResult('button') }}
+                title={copied ? t('overlay.copied') : t(IS_MAC ? 'overlay.copyTextWithHotkeyMac' : 'overlay.copyTextWithHotkey')}
+                aria-keyshortcuts={IS_MAC ? 'Meta+C' : 'Control+C'}
                 className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${copied
                   ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
                   : 'border-white/10 bg-white/10 text-white/90 hover:bg-white/20'
                   }`}
               >
-                {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                {copied ? <SuccessCheck className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
               </button>
               <button
                 type="button"
@@ -565,13 +628,12 @@ export default function Overlay() {
               </button>
             </div>
           </div>
-          {/* 阅读卡正文：flex-1 + min-h-0 让长结果在卡内滚动（窗口高度由原生 Result 布局档决定）。 */}
+          {/* flex-1 + min-h-0：长结果在卡内滚动，卡片本身始终填满窗口高度。 */}
           <div className="mt-3 min-h-0 flex-1 overflow-y-auto rounded-lg px-3 py-2 select-text" style={{ background: 'var(--overlay-surface)' }}>
             <MarkdownResult source={resultMarkdown} />
           </div>
         </div>
-      ) : state === 'fallback' ? (
-        <div
+      ) : state === 'fallback' ? (        <div
           data-overlay-content
           className="pointer-events-auto flex w-full max-w-[520px] flex-col rounded-xl border px-4 py-4"
           style={{
@@ -591,7 +653,8 @@ export default function Overlay() {
                   ? t('overlay.copyFailedHint')
                   : fallbackReason === 'insertion_timeout'
                     ? t('overlay.insertionTimeoutHint')
-                    : t('overlay.fallbackHint')}
+                    // mac 上卡片的复制键是 ⌘C（Rust 侧 keyboard/macos.rs 的 only_command_is_down）
+                    : t(IS_MAC ? 'overlay.fallbackHintMac' : 'overlay.fallbackHint')}
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-2">
@@ -599,14 +662,14 @@ export default function Overlay() {
                 type="button"
                 onClick={() => { void handleCopyFallback('button') }}
                 // 悬浮窗的 bundle 里没有 Tooltip 组件，用原生 title 带出快捷键。
-                title={copied ? t('overlay.copied') : t('overlay.copyTextWithHotkey')}
-                aria-keyshortcuts="Control+C"
+                title={copied ? t('overlay.copied') : t(IS_MAC ? 'overlay.copyTextWithHotkeyMac' : 'overlay.copyTextWithHotkey')}
+                aria-keyshortcuts={IS_MAC ? 'Meta+C' : 'Control+C'}
                 className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${copied
                   ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
                   : 'border-white/10 bg-white/10 text-white/90 hover:bg-white/20'
                   }`}
               >
-                {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                {copied ? <SuccessCheck className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
               </button>
               <button
                 type="button"
@@ -775,6 +838,7 @@ export default function Overlay() {
               传到波形上（bars 的 min-w-0），胶囊本身始终保持完整的胶囊形状。
               用 100vw 而不是 max-w-full：父层宽度也是按内容算的，撑不出约束。 */}
           <div
+            ref={pillRef}
             className={`relative flex max-w-[calc(100vw-8px)] items-center overflow-hidden whitespace-nowrap rounded-full px-4 py-2${recordingPhase && recordingVisualPhase === 'preparing' ? ' overlay-pill-recording-waiting' : ''}${recordingPhase && recordingVisualPhase === 'listening' ? ' overlay-pill-recording-listening' : ''}`}
             style={{ minHeight: '38px' }}
           >
@@ -787,6 +851,33 @@ export default function Overlay() {
                 borderColor: 'var(--overlay-border)',
               }}
             />
+            {/* 最后一帧波形，压平并拢成进度条后淡出（index.css 的 overlay-wave-collapse）。
+                放在处理中内容**外面**：那一层带着入场的透明度动画，放进去会一起被藏住。
+                left 16px = 胶囊 px-4，与波形、进度条的起笔对齐；收完留在 DOM 里是透明的，不碍事。 */}
+            {showWaveCollapse && waveSnapshot && (
+              <div
+                aria-hidden
+                className="overlay-wave-collapse pointer-events-none absolute z-[1] flex items-center gap-[2px]"
+                style={{
+                  left: '16px',
+                  top: '50%',
+                  height: '20px',
+                  marginTop: '-10px',
+                  '--collapse-scale': String(waveCollapseScale),
+                } as CSSProperties}
+              >
+                {waveSnapshot.heights.map((height, index) => {
+                  const h = `${Math.min(18, Math.max(3, height))}px`
+                  return (
+                    <span
+                      key={index}
+                      className="overlay-wave-collapse-bar block w-[2.5px] rounded-full"
+                      style={{ backgroundColor: waveSnapshot.colors[index], height: h, '--from-h': h } as CSSProperties}
+                    />
+                  )
+                })}
+              </div>
+            )}
             {recordingPhase ? (
               <div
                 className="overlay-recording-stage relative z-[1] min-w-0"
@@ -809,7 +900,8 @@ export default function Overlay() {
                     // 静音高警：波形此时是平的、无意义，直接在胶囊里居中显示红字，
                     // 既更醒目、也避免波形+长文字撑破固定宽度把胶囊圆角裁掉。
                     <div
-                      className="flex items-center whitespace-nowrap px-1 text-xs font-semibold text-red-500 animate-pulse"
+                      key={warning}
+                      className="overlay-attention flex items-center whitespace-nowrap px-1 text-xs font-semibold text-red-500"
                       style={{ height: '20px' }}
                     >
                       {warning}
@@ -821,7 +913,7 @@ export default function Overlay() {
                           min-w-0 仍然留着兜底：万一文字特别长，宁可裁波形也不折行。 */}
                       <div className="flex min-w-0 items-center gap-[2px] overflow-hidden" style={{ height: '20px' }}>
                         {visibleBars.map((height, index) => {
-                          const color = getListeningBarColor(index, normalizedBars.length, theme)
+                          const color = palette[index]
                           return (
                             <div
                               key={index}
@@ -841,14 +933,14 @@ export default function Overlay() {
                           以前条件里带 !warning，导致 4 分钟提示一出现，剩下一整分钟都看不到秒数。 */}
                       {showDuration && (
                         <span
-                          className={`ml-1.5 shrink-0 whitespace-nowrap text-right font-mono tabular-nums text-xs${inCountdown ? ' font-semibold' : ''}${urgent ? ' animate-pulse' : ''}`}
+                          className={`ml-1.5 shrink-0 whitespace-nowrap text-right font-mono tabular-nums text-xs${inCountdown ? ' font-semibold' : ''}${urgent ? ' overlay-breathe' : ''}`}
                           style={{ color: timerColor }}
                         >
                           {timerText}
                         </span>
                       )}
                       {warning && (
-                        <span className="ml-2 shrink-0 whitespace-nowrap text-xs text-amber-400 animate-pulse">
+                        <span key={warning} className="overlay-attention ml-2 shrink-0 whitespace-nowrap text-xs text-amber-400">
                           {warning}
                         </span>
                       )}
@@ -857,22 +949,42 @@ export default function Overlay() {
                 </div>
               </div>
             ) : (
-              <div className="relative z-[1] flex min-w-0 items-center" style={{ color: 'var(--overlay-text)' }}>
+              // key 让每种内容各自挂载一次，入场动画才会在换内容时重新播放。
+              // 波形在收的时候，处理中内容等它收到进度条那个位置（约 170ms）再出来。
+              <div
+                key={pillContentKey ?? pillMorphKey}
+                className={`relative z-[1] flex min-w-0 items-center${animatePillContent ? ' overlay-pill-content-enter' : ''}`}
+                style={{
+                  color: 'var(--overlay-text)',
+                  animationDelay: showWaveCollapse ? '170ms' : undefined,
+                }}
+              >
                 {state === 'thinking' && (
                   <div className="flex items-center gap-2">
-                    <div className="relative h-1 w-12 overflow-hidden rounded-full bg-white/10">
-                      <div
-                        className="absolute left-0 top-0 h-full rounded-full"
-                        style={{
-                          backgroundColor: thinkingColor,
-                          width: '100%',
-                          transformOrigin: 'left',
-                          animation: `progress-fill ${thinkingDuration}s cubic-bezier(0.4, 0, 0.2, 1) forwards`,
-                        }}
-                      />
+                    {/* 三段式进度（估计段 → 慢蹭段 → 流光），动画定义与原因见 index.css 的
+                        overlay-progress-*。--estimate 是估计时长，后两段都以它为延迟起点。 */}
+                    <div
+                      className="relative h-1 w-12 overflow-hidden rounded-full bg-white/10"
+                      style={{ '--estimate': `${thinkingDuration}s` } as CSSProperties}
+                    >
+                      <div className="overlay-progress-estimate absolute inset-0">
+                        <div
+                          className="overlay-progress-creep absolute inset-0 rounded-full"
+                          style={{ backgroundColor: thinkingColor }}
+                        />
+                      </div>
+                      <div className="overlay-progress-sheen absolute inset-y-0 left-0 rounded-full" aria-hidden />
                     </div>
-                    <span className="text-xs whitespace-nowrap" style={{ color: thinkingColor }}>
-                      {thinkingNote === 'late' ? t('overlay.awaitingLateResult') : t('overlay.processing')}
+                    {/* AI 整理时带一枚星芒。颜色跟处理中文字走（也就是用户的波形主题），
+                        不另配彩虹渐变：胶囊配色是用户自己选的，叠一层流行色会撞。
+                        「已超时仍在等」那句不带：那时要传达的是"慢了"，不是"在做 AI"。 */}
+                    <span className="flex items-center gap-1 text-xs whitespace-nowrap" style={{ color: thinkingColor }}>
+                      {thinkingAi && thinkingNote !== 'late' && (
+                        <Sparkles aria-hidden className="overlay-ai-sparkle h-3.5 w-3.5 shrink-0" strokeWidth={2.2} />
+                      )}
+                      {thinkingNote === 'late'
+                        ? t('overlay.awaitingLateResult')
+                        : t(thinkingAi ? 'overlay.processingAi' : 'overlay.processing')}
                     </span>
                     {/* 这里**故意**不写「Esc 取消」。Esc 取消的能力照常生效（原生钩子 +
                         escape-action，与本组件无关），只是这行提示不该出现在悬浮窗上：

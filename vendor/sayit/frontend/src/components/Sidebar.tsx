@@ -1,5 +1,6 @@
-import { useEffect, useSyncExternalStore } from 'react'
-import { NavLink } from 'react-router-dom'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
+import { NavLink, useLocation } from 'react-router-dom'
+import { useSlidingIndicator } from '@/components/ui/useSlidingIndicator'
 import { Home, Clock, BookOpen, Settings, Info, Wifi, WifiOff, Cpu, Cloud, AudioLines, Sparkles, Wand2, Bluetooth, Gamepad2, Activity, Wrench } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tooltip } from '@/components/ui/tooltip'
@@ -8,6 +9,11 @@ import { getModeStatus, refreshModeStatus, subscribeModeStatus } from '@/stores/
 import { getLocale } from '@/i18n'
 import type { TranslationKey } from '@/i18n'
 import { useT } from '@/i18n/useT'
+import { IS_MAC } from '@/lib/platform'
+// mac 侧栏顶部的品牌图标：从 src-tauri/icons/icon.png（256px）按精确尺寸高质量缩出来的 1 倍 / 2 倍图。
+// 让浏览器把大图现场缩到 28px 会发虚，图标里那行 SayIt 就看不清了。
+import macIcon from '@/assets/app-icon-28.png'
+import macIcon2x from '@/assets/app-icon-28@2x.png'
 
 // 导航项存 key 而不是文案：切语言时这些常量不会重新求值（模块级只算一次），
 // 存成中文串就会永远停在启动时那个语言。
@@ -48,8 +54,10 @@ function NavItem({
       to={to}
       className={({ isActive }) =>
         cn(
-          'flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors',
-          isActive ? 'bg-sidebar-item-active font-medium text-sidebar-text-active' : 'text-sidebar-text hover:bg-sidebar-item-hover hover:text-sidebar-text-active',
+          // 选中底色由组里的滑块画（见 Sidebar 里的 useSlidingIndicator），这里只管文字。
+          // relative z-[1]：滑块是组里最后一个子元素（space-y 的缘故），不抬一层会盖住文字。
+          'relative z-[1] flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors',
+          isActive ? 'font-medium text-sidebar-text-active' : 'text-sidebar-text hover:bg-sidebar-item-hover hover:text-sidebar-text-active',
         )
       }
     >
@@ -79,8 +87,8 @@ function IconOnlyNavItem({
         aria-label={label}
         className={({ isActive }) =>
           cn(
-            'flex items-center justify-center rounded-lg p-2 transition-colors',
-            isActive ? 'bg-sidebar-item-active text-sidebar-text-active' : 'text-sidebar-text hover:bg-sidebar-item-hover hover:text-sidebar-text-active',
+            'relative z-[1] flex items-center justify-center rounded-lg p-2 transition-colors',
+            isActive ? 'text-sidebar-text-active' : 'text-sidebar-text hover:bg-sidebar-item-hover hover:text-sidebar-text-active',
           )
         }
       >
@@ -105,9 +113,13 @@ function IconOnlyNavItem({
  */
 function FooterIcons() {
   const t = useT()
+  const { pathname } = useLocation()
+  const groupRef = useRef<HTMLDivElement>(null)
+  const indicatorRef = useSlidingIndicator(groupRef, pathname, { activeSelector: '[aria-current="page"]' })
 
   return (
-    <div className="flex items-center gap-1">
+    <div ref={groupRef} className="relative flex items-center gap-1">
+      <span ref={indicatorRef} aria-hidden className="sliding-indicator rounded-lg bg-sidebar-item-active" />
       {footerNavItems.map(({ to, icon, labelKey }) => (
         <IconOnlyNavItem key={to} to={to} icon={icon} label={t(labelKey)} />
       ))}
@@ -180,9 +192,22 @@ function ModeIndicator() {
 
 export default function Sidebar() {
   const t = useT()
+  const { pathname } = useLocation()
+  const navGroupRef = useRef<HTMLDivElement>(null)
+  // 当前页在底部那排（设置 / 关于）时这一组没有选中项，滑块淡出；从那边切回来时原地出现，不跨组滑。
+  const navIndicatorRef = useSlidingIndicator(navGroupRef, pathname, { activeSelector: '[aria-current="page"]' })
   return (
     <nav className="flex w-48 flex-col border-r border-sidebar-border bg-sidebar py-4">
-      <div className="flex-1 space-y-1 px-3">
+      {/* mac：标题栏左边归系统红绿灯，图标和名字放在侧栏最上面、「首页」上方（Windows 的在标题栏里）。
+          图标中心对齐下面导航项的图标列（距侧栏左边 32px）。 */}
+      {IS_MAC && (
+        <div className="mb-3 flex items-center gap-2.5 pl-[18px] pr-3">
+          <img src={macIcon} srcSet={`${macIcon} 1x, ${macIcon2x} 2x`} width={28} height={28}
+            alt="" aria-hidden className="h-7 w-7 shrink-0" draggable={false} />
+          <span className="text-sm text-sidebar-text-active" style={{ fontFamily: "'Nunito', sans-serif", fontWeight: 800, letterSpacing: '0.01em' }}>SayIt</span>
+        </div>
+      )}
+      <div ref={navGroupRef} className="relative flex-1 space-y-1 px-3">
         {dailyNavItems.map(({ to, icon, labelKey }) => (
           <NavItem key={to} to={to} icon={icon} label={t(labelKey)} />
         ))}
@@ -194,13 +219,16 @@ export default function Sidebar() {
           <NavItem key={to} to={to} icon={icon} label={t(labelKey)} />
         ))}
 
-        {/* VoiceHub：遥控器工作区（宿主 /remote/* 页面，不在 vendor 路由内）。 */}
+        {/* VoiceHub：遥控器工作区（宿主 /remote/* 页面，不在 vendor 路由内）。
+            必须排在滑块前面——滑块要留在组的最后一个子元素（见下一行注释）。 */}
         <p className="px-3 pb-2 pt-5 text-[11px] font-semibold text-muted-foreground">{getLocale() === 'en' ? 'REMOTE' : '遥控器'}</p>
         <NavItem to="/remote/connection" icon={Bluetooth} label={getLocale() === 'en' ? 'Connection' : '设备连接'} />
         <NavItem to="/remote/buttons" icon={Gamepad2} label={getLocale() === 'en' ? 'Button mapping' : '按键映射'} />
         <NavItem to="/remote/stats" icon={Activity} label={getLocale() === 'en' ? 'Statistics' : '使用统计'} />
         <NavItem to="/remote/history" icon={Clock} label={getLocale() === 'en' ? 'Sessions' : '语音会话'} />
         <NavItem to="/remote/diagnostics" icon={Wrench} label={getLocale() === 'en' ? 'Diagnostics' : '设备自检'} />
+        {/* 滑块放最后：放第一个的话 space-y-1 会给"首页"加一个 margin-top，整列下移 4px。 */}
+        <span ref={navIndicatorRef} aria-hidden className="sliding-indicator rounded-lg bg-sidebar-item-active" />
       </div>
 
       <div className="space-y-3 px-3 pt-4">
