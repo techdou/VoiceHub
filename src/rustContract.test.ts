@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import remoteCanvas from "./components/RemoteCanvas.vue?raw"
 import type { RemoteButtonId } from "./types"
 
 /// 前后端契约对照：前端展示副本 vs Rust 语义权威，两边源码经 ?raw 读取
@@ -75,6 +76,8 @@ function frontendProviderLiterals(): string[] {
 
 describe("rust ↔ frontend contract", () => {
   it("RemoteButtonId matches the Rust RemoteButton wire names", () => {
+    const hotspots = [...remoteCanvas.matchAll(/\{ id: "(\w+)", x:/g)].map((m) => m[1]).sort()
+    expect(hotspots).toEqual(rustRemoteButtonWires())
     expect(frontendRemoteButtonIds()).toEqual(rustRemoteButtonWires())
     // 9 键模型锚点（2026-09-27 真机重采：电源/TV/左右走蓝牙键盘 VK；
     // 返回/音量±用户态不可达移除）：防两侧漂移。

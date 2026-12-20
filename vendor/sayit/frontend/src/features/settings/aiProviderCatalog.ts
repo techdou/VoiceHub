@@ -209,6 +209,31 @@ export function blankProfile(providerValue = preferredAiProviderValue()): AiProf
   }
 }
 
+/** 切换端点时替换自动带入的旧密钥。toSavedKey 仅可来自目标地址对应的配置。 */
+export function keyAfterProviderSwitch(input: {
+  key: string
+  fromProvider: string
+  fromUrl: string
+  toUrl: string
+  toSavedKey: string
+  profiles: AiProfile[]
+}): string {
+  const key = input.key.trim()
+  if (!key) return input.toSavedKey
+  const originOf = (url: string): string => {
+    try {
+      return new URL(url.trim()).origin.toLowerCase()
+    } catch {
+      return url.trim().toLowerCase()
+    }
+  }
+  if (originOf(input.fromUrl) === originOf(input.toUrl)) return input.key
+  const savedUnderPrevious = input.profiles.some(
+    (p) => p.provider === input.fromProvider && p.apiKey.trim() === key,
+  )
+  return savedUnderPrevious ? input.toSavedKey : input.key
+}
+
 /**
  * 端点的主机名，且**只在它不是这家供应商的默认地址时**才返回，否则空串。
  *

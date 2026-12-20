@@ -13,6 +13,7 @@ import { useT } from '@/i18n/useT'
 import { appPromptRuleDisplayName, promptPresetDisplayName } from '@/i18n/displayNames'
 import { InfoTip } from '@/components/ui/info-tip'
 import { IS_MAC } from '@/lib/platform'
+import { formatProcessNamesInput, parseProcessNamesInput } from './appPromptRules'
 
 /**
  * 「检测当前应用」的倒计时秒数。
@@ -76,6 +77,8 @@ export default function AppPromptRulesSection({
 }) {
   const t = useT()
   const [drafts, setDrafts] = useState<Record<string, AppPromptRule>>({})
+  /** 编辑中的进程名原始文本：允许用户先打空格、逗号或换行，不立刻被数组回填吞掉 */
+  const [processNameTexts, setProcessNameTexts] = useState<Record<string, { text: string; names: string[] }>>({})
   const [expandedRules, setExpandedRules] = useState<Set<string>>(new Set())
   const [savingId, setSavingId] = useState<string | null>(null)
   // 新建规则表单（null = 未展开）
@@ -125,6 +128,17 @@ export default function AppPromptRulesSection({
           ...patch,
         },
       }
+    })
+  }
+
+  const updateProcessNames = (ruleId: string, raw: string) => {
+    const processNames = parseProcessNamesInput(raw)
+    setProcessNameTexts((current) => ({
+      ...current,
+      [ruleId]: { text: raw, names: processNames },
+    }))
+    updateDraft(ruleId, {
+      matcher: { ...drafts[ruleId]?.matcher, processNames },
     })
   }
 
@@ -186,10 +200,7 @@ export default function AppPromptRulesSection({
   const handleCreate = async () => {
     if (!newRule) return
     const name = newRule.name.trim()
-    const processNames = newRule.processName
-      .split(/[,\uFF0C\s]+/)
-      .map((item) => item.trim())
-      .filter(Boolean)
+    const processNames = parseProcessNamesInput(newRule.processName)
     if (!name || processNames.length === 0) return
     await onCreateRule({
       name,
@@ -207,6 +218,13 @@ export default function AppPromptRulesSection({
     setSavingId(ruleId)
     try {
       await onSaveRule(draft)
+      // 保存成功后按已存值重新格式化回填，去掉输入过程中留下的多余分隔符
+      setProcessNameTexts((current) => {
+        if (!(ruleId in current)) return current
+        const next = { ...current }
+        delete next[ruleId]
+        return next
+      })
     } finally {
       setSavingId(null)
     }
@@ -264,11 +282,13 @@ export default function AppPromptRulesSection({
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-foreground">{t(IS_MAC ? 'appPrompt.processNameMac' : 'appPrompt.processName')}</label>
                   <div className="flex gap-2">
-                    <input
+                    <textarea
                       value={newRule.processName}
                       onChange={(event) => setNewRule({ ...newRule, processName: event.target.value })}
+                      rows={1}
                       placeholder={t(IS_MAC ? 'appPrompt.processPlaceholderMac' : 'appPrompt.processPlaceholder')}
-                      className="w-0 flex-1 rounded-md border border-input-border bg-input-bg px-3 py-1.5 text-sm"
+                      className="w-0 flex-1 resize-none rounded-md border border-input-border bg-input-bg px-3 py-1.5 text-sm leading-normal"
+                      style={{ fieldSizing: 'content' as never, maxHeight: '7rem' }}
                     />
                     <Button
                       size="sm"
@@ -328,7 +348,7 @@ export default function AppPromptRulesSection({
                   {t('appPrompt.cancel')}
                 </button>
                 <button
-                  disabled={!newRule.name.trim() || !newRule.processName.trim()}
+                  disabled={!newRule.name.trim() || parseProcessNamesInput(newRule.processName).length === 0}
                   onClick={() => void handleCreate()}
                   className="rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
                 >
@@ -344,6 +364,11 @@ export default function AppPromptRulesSection({
             const draft = drafts[rule.id] || rule
             const dirty = !isSameRule(draft, rule)
             const isExpanded = expandedRules.has(rule.id)
+            const processNames = draft.matcher.processNames || []
+            const processNameEntry = processNameTexts[rule.id]
+            const processNameText = processNameEntry && processNameEntry.names === processNames
+              ? processNameEntry.text
+              : formatProcessNamesInput(processNames)
 
             return (
               <div
@@ -391,16 +416,13 @@ export default function AppPromptRulesSection({
                       {!rule.builtin && (
                         <div className="space-y-1.5">
                           <label className="text-xs font-medium text-foreground">{t(IS_MAC ? 'appPrompt.processNameMac' : 'appPrompt.processName')}</label>
-                          <input
-                            value={(draft.matcher.processNames || []).join(', ')}
-                            onChange={(event) => updateDraft(rule.id, {
-                              matcher: {
-                                ...draft.matcher,
-                                processNames: event.target.value.split(/[,\uFF0C\s]+/).map((s) => s.trim()).filter(Boolean),
-                              },
-                            })}
+                          <textarea
+                            value={processNameText}
+                            onChange={(event) => updateProcessNames(rule.id, event.target.value)}
+                            rows={1}
                             placeholder={t(IS_MAC ? 'appPrompt.processPlaceholderMac' : 'appPrompt.processPlaceholder')}
-                            className="w-full rounded-md border border-input-border bg-input-bg px-3 py-1.5 text-sm"
+                            className="w-full resize-none rounded-md border border-input-border bg-input-bg px-3 py-1.5 text-sm leading-normal"
+                            style={{ fieldSizing: 'content' as never, maxHeight: '7rem' }}
                           />
                         </div>
                       )}

@@ -2,6 +2,12 @@
 
 Source: https://github.com/crosswk/SayIt
 Revision: 4fdeae9 (upstream 0.2.5, full re-import; supersedes the 6e7c5e5 0.2.2 base)
+Selected fixes through 905125d (base remains 0.2.5):
+- da54a0a: provider switching and saved keys, with stricter endpoint checks.
+- 3f8befc: integrated Qwen audio prompt and cleanup routing.
+- 377dd56 and f260b08: realtime audio resampling, compatible API parameter
+  handling and preservation of custom transcription model IDs.
+
 Copyright: Liu Qianglong and SayIt contributors, 2026.
 License: GNU Affero General Public License version 3; see LICENSE.
 

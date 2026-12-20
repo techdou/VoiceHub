@@ -43,7 +43,6 @@ const keys: KeySpec[] = [
   { id: "ok", x: 50.2, y: 21.1, w: 56, h: 56, round: true },
   { id: "right", x: 80.6, y: 21.1, w: 30, h: 30, round: true },
   { id: "down", x: 50.2, y: 28.6, w: 30, h: 30, round: true },
-  { id: "back", x: 29.4, y: 36.0, w: 44, h: 44, round: true },
   { id: "home", x: 29.4, y: 45.3, w: 44, h: 44, round: true },
   { id: "menu", x: 29.5, y: 54.6, w: 44, h: 44, round: true },
   { id: "tv", x: 70.3, y: 54.7, w: 44, h: 44, round: true },

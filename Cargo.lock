@@ -5280,7 +5280,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voicehub-app"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5306,7 +5306,7 @@ dependencies = [
 
 [[package]]
 name = "voicehub-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chrono",
  "serde",
@@ -5358,7 +5358,7 @@ dependencies = [
 
 [[package]]
 name = "voicehub-windows"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "futures",
  "log",

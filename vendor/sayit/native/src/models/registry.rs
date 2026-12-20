@@ -4,6 +4,7 @@ use super::catalog::{self, LocalModelInfo, ModelInfo};
 use super::downloader;
 use crate::storage::Storage;
 use serde::Serialize;
+use std::io::Write;
 use std::path::Path;
 use tauri::AppHandle;
 
@@ -133,12 +134,38 @@ pub fn delete_model(model_id: String) -> Result<(), String> {
     if model_id == super::custom::ID { return Err("Custom models remain in their original location; select another file to change models".into()); }
     let model_path = downloader::checked_model_dir(&model_id)?;
     let _delete_lease = downloader::acquire_model_path(&model_path)?;
-    if model_path.exists() {
-        std::fs::remove_dir_all(&model_path)
-            .map_err(|e| format!("Failed to delete model: {}", e))?;
-        log::info!("Deleted model: {}", model_id);
+    let model = catalog::get_available_models().into_iter()
+        .find(|model| model.id == model_id)
+        .ok_or_else(|| "Unknown built-in model".to_string())?;
+    delete_builtin_files(&model_path, &model).map_err(|e| format!("Failed to delete model: {e}"))
+}
+
+// 模型目录也可能混有用户文件。仅删除已知文件，保留目录内的其它内容。
+fn delete_builtin_files(dir: &Path, model: &ModelInfo) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::ErrorKind;
+    let meta = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if is_link_or_junction(&meta) || !meta.is_dir() {
+        return Err(ErrorKind::InvalidInput.into());
     }
-    Ok(())
+    if let Some(source) = model.sources.first() {
+        for file in &source.files {
+            match fs::remove_file(dir.join(&file.name)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+    }
+    if read_matching_meta(dir, &model.id).is_some() {
+        fs::remove_file(dir.join(META_FILE_NAME))?;
+    }
+    match fs::remove_dir(dir) {
+        Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result,
+    }
 }
 
 /// 打开模型存储目录
@@ -185,40 +212,103 @@ pub fn get_models_dir() -> ModelsDirInfo {
     }
 }
 
-/// 递归复制目录/文件（跨盘 rename 失败时的兜底）。
-fn copy_path_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    if src.is_dir() {
-        std::fs::create_dir_all(dst).map_err(|e| format!("Failed to create directory: {}", e))?;
-        for entry in std::fs::read_dir(src).map_err(|e| format!("Failed to read directory: {}", e))? {
-            let entry = entry.map_err(|e| format!("Failed to read directory entry: {}", e))?;
-            copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-    } else {
-        std::fs::copy(src, dst).map_err(|e| format!("Failed to copy file: {}", e))?;
+const META_FILE_NAME: &str = "meta.json";
+
+/// 链接 / Windows junction（以及其它重解析点）都不当作普通目录或文件跟随。
+fn is_link_or_junction(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
     }
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
-/// 把旧模型根目录下的每个条目移动到新根目录。
-/// 优先 rename（同盘瞬时）；跨盘失败则递归复制后删除源。
-/// 目标已存在同名条目则跳过（不覆盖新目录已有内容）。
-fn move_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
-    for entry in std::fs::read_dir(from).map_err(|e| format!("Failed to read old directory: {}", e))? {
-        let entry = entry.map_err(|e| format!("Failed to read directory entry: {}", e))?;
-        let src = entry.path();
-        let dst = to.join(entry.file_name());
-        if dst.exists() {
+fn is_plain_file_name(name: &str) -> bool {
+    use std::path::Component;
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.chars().any(|c| c == '/' || c == '\\' || c == '\0')
+        && {
+            let mut components = Path::new(name).components();
+            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+        }
+}
+
+fn read_matching_meta(model_dir: &Path, model_id: &str) -> Option<Vec<u8>> {
+    let meta_path = model_dir.join(META_FILE_NAME);
+    let meta = std::fs::symlink_metadata(&meta_path).ok()?;
+    if is_link_or_junction(&meta) || !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(&meta_path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    (value.get("id").and_then(|v| v.as_str()) == Some(model_id)).then_some(bytes)
+}
+
+/// 可写性检查不能覆盖用户已有的同名文件。
+fn probe_writable_dir(dir: &Path) -> Result<(), String> {
+    let probe = dir.join(format!(".sayit-write-{}", uuid::Uuid::new_v4()));
+    std::fs::File::create_new(&probe).map_err(|e| format!("Directory is not writable: {e}"))?;
+    std::fs::remove_file(probe).map_err(|e| format!("Failed to remove write probe: {e}"))
+}
+
+/// 目录可能是整个盘符。只按内置清单取文件，不枚举用户的目录树。
+fn migrate_builtin_models(from: &Path, to: &Path) -> Result<(), String> {
+    use std::fs;
+    use std::io::ErrorKind;
+
+    let plain_dir = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_link_or_junction(&m))
+    };
+    if !plain_dir(from) {
+        return Ok(());
+    }
+    if !plain_dir(to) {
+        return Err("Model directory must be a real directory, not a link or junction".into());
+    }
+    for model in catalog::get_available_models() {
+        let src = from.join(&model.id);
+        let dst = to.join(&model.id);
+        if !is_plain_file_name(&model.id) || to.starts_with(&src) || !plain_dir(&src) {
             continue;
         }
-        if std::fs::rename(&src, &dst).is_ok() {
+        let Some(meta) = read_matching_meta(&src, &model.id) else { continue };
+        // 与 list_downloaded_models 使用同一份文件清单。跳过残缺模型及链接。
+        let Some(source) = model.sources.first() else { continue };
+        if source.files.is_empty() || !source.files.iter().all(|f| {
+            is_plain_file_name(&f.name) && fs::symlink_metadata(src.join(&f.name))
+                .is_ok_and(|m| m.is_file() && !is_link_or_junction(&m))
+        }) {
             continue;
         }
-        // 跨盘：递归复制后删除源
-        copy_path_recursive(&src, &dst)?;
-        if src.is_dir() {
-            let _ = std::fs::remove_dir_all(&src);
-        } else {
-            let _ = std::fs::remove_file(&src);
+        match fs::symlink_metadata(&dst) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to inspect model destination: {e}")),
+        }
+        // 复制完成后才让模型出现在清单中。失败只清理本次新建的临时目录。
+        let staging = to.join(format!(".sayit-copy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&staging).map_err(|e| format!("Failed to stage model: {e}"))?;
+        let result = (|| -> std::io::Result<()> {
+            for file in &source.files {
+                let mut input = fs::File::open(src.join(&file.name))?;
+                let mut output = fs::File::create_new(staging.join(&file.name))?;
+                std::io::copy(&mut input, &mut output)?;
+            }
+            fs::File::create_new(staging.join(META_FILE_NAME))?.write_all(&meta)?;
+            fs::rename(&staging, &dst)
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("Failed to copy model {}: {e}", model.id));
         }
     }
     Ok(())
@@ -226,7 +316,7 @@ fn move_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
 
 /// 设置模型存储位置。
 /// - `dir`：新目录（绝对路径）；传 None 或空串 = 恢复默认路径。
-/// - `move_existing`：为 true 时把旧目录下已下载的模型一并移动到新目录。
+/// - `move_existing`：为 true 时把旧目录下已下载的内置模型安全复制到新目录（保留原件）。
 ///
 /// 会校验新目录可创建且可写；随后更新进程内生效路径并持久化到设置，
 /// 使重启后仍生效（main.rs 启动时会读取 `localAsr.modelsDir`）。
@@ -241,18 +331,16 @@ pub async fn set_models_dir(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let _storage_lease = downloader::acquire_model_storage()?;
     let old_dir = downloader::models_dir();
     let new_dir = match &trimmed {
         Some(d) => std::path::PathBuf::from(d),
         None => downloader::default_models_dir(),
     };
 
-    // 迁移、切换生效路径和持久化必须作为一个整体与下载/删除互斥。
-    let _storage_lease = if new_dir != old_dir {
-        Some(downloader::acquire_model_storage()?)
-    } else {
-        None
-    };
+    if !new_dir.is_absolute() {
+        return Err("Model directory must be an absolute path".into());
+    }
 
     // 目标与当前一致：仅确保持久化的设置与之同步，不做迁移。
     if new_dir != old_dir {
@@ -262,21 +350,20 @@ pub async fn set_models_dir(
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             std::fs::create_dir_all(&new_for_task)
                 .map_err(|e| format!("Failed to create directory: {}", e))?;
-            // 可写性探测
-            let probe = new_for_task.join(".sayit_write_test");
-            std::fs::write(&probe, b"ok").map_err(|e| format!("Directory is not writable: {}", e))?;
-            let _ = std::fs::remove_file(&probe);
-            if move_existing && old_for_task.exists() {
-                move_dir_contents(&old_for_task, &new_for_task)?;
+            let new_meta = std::fs::symlink_metadata(&new_for_task)
+                .map_err(|e| format!("Failed to inspect directory: {}", e))?;
+            if is_link_or_junction(&new_meta) || !new_meta.is_dir() {
+                return Err("Model directory must be a real directory, not a link or junction".into());
+            }
+            probe_writable_dir(&new_for_task)?;
+            if move_existing {
+                migrate_builtin_models(&old_for_task, &new_for_task)?;
             }
             Ok(())
         })
         .await
         .map_err(|e| format!("Model migration task failed: {}", e))??;
     }
-
-    // 更新进程内生效路径：自定义 → Some，恢复默认 → None
-    downloader::set_custom_models_dir(trimmed.as_ref().map(|_| new_dir.clone()));
 
     // 持久化（重启后由 main.rs 读回）。恢复默认时存空串。
     let value = match &trimmed {
@@ -287,6 +374,8 @@ pub async fn set_models_dir(
         .set("localAsr.modelsDir", &value)
         .map_err(|e| format!("Failed to save setting: {}", e))?;
 
+    // 持久化成功后才切换运行时目录，避免保存失败时仍向新路径写入。
+    downloader::set_custom_models_dir(trimmed.map(|_| new_dir.clone()));
     Ok(new_dir.to_string_lossy().to_string())
 }
 
@@ -309,4 +398,243 @@ pub fn open_model_folder(model_id: String) -> Result<String, String> {
         let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "sayit-registry-{}-{}-{}",
+                tag,
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn first_two_models() -> (catalog::ModelInfo, String, catalog::ModelInfo, String) {
+        let models = catalog::get_available_models();
+        let first = models[0].clone();
+        let first_file = first.sources[0].files[0].name.clone();
+        let second = models[1].clone();
+        let second_file = second.sources[0].files[0].name.clone();
+        (first, first_file, second, second_file)
+    }
+
+    fn write_model(dir: &Path, model: &catalog::ModelInfo, file: &str, content: &[u8]) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(META_FILE_NAME),
+            serde_json::json!({ "id": model.id }).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join(file), content).unwrap();
+    }
+
+    #[test]
+    fn deleting_model_keeps_unrelated_files() {
+        let temp = TempDir::new("delete");
+        let (model, name, _, _) = first_two_models();
+        let dir = temp.path().join(&model.id);
+        write_model(&dir, &model, &name, b"weights");
+        fs::write(dir.join("personal.txt"), b"keep").unwrap();
+        delete_builtin_files(&dir, &model).unwrap();
+        assert_eq!(fs::read(dir.join("personal.txt")).unwrap(), b"keep");
+        assert!(!dir.join(name).exists());
+        assert!(!dir.join(META_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn migration_from_mixed_root_to_subdir_keeps_personal_files() {
+        let temp = TempDir::new("mixed-root");
+        let old = temp.path().join("old-root");
+        let new = old.join("nested").join("models");
+        fs::create_dir_all(&new).unwrap();
+        let (model, known_file, _, _) = first_two_models();
+
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("personal.txt"), b"personal").unwrap();
+        fs::create_dir_all(old.join("photos")).unwrap();
+        fs::write(old.join("photos/pic.txt"), b"pic").unwrap();
+        fs::write(old.join("custom.gguf"), b"GGUFcustom").unwrap();
+
+        let src_model = old.join(&model.id);
+        write_model(&src_model, &model, &known_file, b"weights");
+        fs::write(src_model.join("extra.txt"), b"private-extra").unwrap();
+        fs::create_dir_all(src_model.join("sub")).unwrap();
+        fs::write(src_model.join("sub/nested.bin"), b"nested").unwrap();
+
+        migrate_builtin_models(&old, &new).unwrap();
+
+        assert_eq!(fs::read(old.join("personal.txt")).unwrap(), b"personal".to_vec());
+        assert!(old.join("photos/pic.txt").exists());
+        assert!(old.join("custom.gguf").exists());
+        assert!(!new.join("personal.txt").exists());
+        assert!(!new.join("photos").exists());
+        assert!(!new.join("custom.gguf").exists());
+        assert!(!new.join("nested").exists());
+
+        let dst_model = new.join(&model.id);
+        assert_eq!(fs::read(dst_model.join(&known_file)).unwrap(), b"weights".to_vec());
+        assert_eq!(
+            fs::read(dst_model.join(META_FILE_NAME)).unwrap(),
+            fs::read(src_model.join(META_FILE_NAME)).unwrap()
+        );
+        assert!(!dst_model.join("extra.txt").exists());
+        assert!(!dst_model.join("sub").exists());
+        assert!(src_model.join(&known_file).exists());
+        assert!(src_model.join("extra.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_weights_fail_cleanly_and_can_be_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = TempDir::new("locked");
+        let (model, name, _, _) = first_two_models();
+        let src = temp.path().join(&model.id);
+        let dst = temp.path().join("new");
+        fs::create_dir(&dst).unwrap();
+        write_model(&src, &model, &name, b"weights");
+        let lock = fs::OpenOptions::new().read(true).share_mode(0)
+            .open(src.join(&name)).unwrap();
+        assert!(migrate_builtin_models(temp.path(), &dst).is_err());
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+        drop(lock);
+        migrate_builtin_models(temp.path(), &dst).unwrap();
+        assert_eq!(fs::read(dst.join(&model.id).join(&name)).unwrap(), b"weights");
+        assert_eq!(fs::read(src.join(&name)).unwrap(), b"weights");
+    }
+
+    #[test]
+    fn migration_requires_matching_meta_and_never_overwrites_target() {
+        let temp = TempDir::new("no-overwrite");
+        let old = temp.path().join("old");
+        let new = temp.path().join("new");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        let (first, first_file, second, second_file) = first_two_models();
+
+        let mismatched = old.join(&first.id);
+        fs::create_dir_all(&mismatched).unwrap();
+        fs::write(mismatched.join(META_FILE_NAME), r#"{"id":"not-this-model"}"#).unwrap();
+        fs::write(mismatched.join(&first_file), b"should-not-copy").unwrap();
+
+        let arbitrary = old.join("my-personal-model");
+        fs::create_dir_all(&arbitrary).unwrap();
+        fs::write(arbitrary.join(META_FILE_NAME), r#"{"id":"my-personal-model"}"#).unwrap();
+        fs::write(arbitrary.join("weights.gguf"), b"mine").unwrap();
+
+        let existing = new.join(&second.id);
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join(&second_file), b"existing-weights").unwrap();
+        write_model(&old.join(&second.id), &second, &second_file, b"new-weights");
+
+        migrate_builtin_models(&old, &new).unwrap();
+
+        assert!(!new.join(&first.id).exists());
+        assert!(!new.join("my-personal-model").exists());
+        assert_eq!(fs::read(existing.join(&second_file)).unwrap(), b"existing-weights".to_vec());
+        assert!(!existing.join(META_FILE_NAME).exists());
+        assert_eq!(fs::read(old.join(&second.id).join(&second_file)).unwrap(), b"new-weights".to_vec());
+    }
+
+    #[test]
+    fn write_probe_does_not_overwrite_existing_files() {
+        let temp = TempDir::new("probe");
+        let sentinel = temp.path().join(".sayit_write_test");
+        fs::write(&sentinel, b"precious").unwrap();
+
+        probe_writable_dir(temp.path()).unwrap();
+
+        assert_eq!(fs::read(&sentinel).unwrap(), b"precious".to_vec());
+        let entries: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![".sayit_write_test".to_string()]);
+    }
+
+    #[cfg(unix)]
+    fn make_file_link(src: &Path, dst: &Path) -> bool {
+        std::os::unix::fs::symlink(src, dst).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn make_dir_link(src: &Path, dst: &Path) -> bool {
+        std::os::unix::fs::symlink(src, dst).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn make_file_link(src: &Path, dst: &Path) -> bool {
+        std::os::windows::fs::symlink_file(src, dst).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn make_dir_link(src: &Path, dst: &Path) -> bool {
+        if std::os::windows::fs::symlink_dir(src, dst).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dst)
+            .arg(src)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn migration_does_not_follow_links_or_junctions() {
+        let temp = TempDir::new("links");
+        let old = temp.path().join("old");
+        let new = temp.path().join("new");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let (linked_dir_model, linked_dir_file, linked_file_model, linked_file_name) = first_two_models();
+
+        write_model(&outside, &linked_dir_model, &linked_dir_file, b"outside");
+        let dir_linked = make_dir_link(&outside, &old.join(&linked_dir_model.id));
+
+        let real_model = old.join(&linked_file_model.id);
+        fs::create_dir_all(&real_model).unwrap();
+        fs::write(
+            real_model.join(META_FILE_NAME),
+            serde_json::json!({ "id": linked_file_model.id }).to_string(),
+        )
+        .unwrap();
+        let outside_file = outside.join("outside-known-file.gguf");
+        fs::write(&outside_file, b"outside-file").unwrap();
+        let file_linked = make_file_link(&outside_file, &real_model.join(&linked_file_name));
+
+        migrate_builtin_models(&old, &new).unwrap();
+
+        assert!(!new.join(&linked_dir_model.id).exists());
+        assert!(!new.join(&linked_file_model.id).exists());
+        assert_eq!(fs::read(&outside_file).unwrap(), b"outside-file".to_vec());
+        if !dir_linked && !file_linked {
+            eprintln!("skipped link assertions: platform could not create links");
+        }
+    }
 }

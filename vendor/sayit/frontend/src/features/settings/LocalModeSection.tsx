@@ -294,7 +294,7 @@ function ModelsDirSection({ onChanged }: { onChanged: () => void }) {
     setBusy(true)
     setError('')
     try {
-      // 一律自动迁移已下载的模型到新目录
+      // 一律自动安全复制已下载的内置模型到新目录（后端保留原文件、不覆盖目标）
       await invoke<string>('set_models_dir', { dir: pending.dir, moveExisting: true })
       setPending(null)
       await load()
